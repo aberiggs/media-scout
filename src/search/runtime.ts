@@ -134,7 +134,12 @@ function activityPromptPreview(prompt: string): string {
 const ACTIVITY_DOWNLOAD_STATES = new Set(['sending', 'submitted', 'uncertain']);
 const activityDownloadKey = (value: string): string => createHash('sha256').update(value.trim().toLocaleLowerCase()).digest('hex');
 const ACTIVITY_REDACTION = /\[private identifier\]|\[private link\]|\[redacted\]/gu;
+const UNSAFE_ACTIVITY_TITLE = /\[(?:redacted|private link|private identifier)\][/?#&%="':]/iu;
 const activityMatchText = (value: string): string => value.toLocaleLowerCase().replace(ACTIVITY_REDACTION, '').replace(/\s+/gu, ' ').trim();
+const activityTitle = (value: string, secrets: readonly string[]): string | undefined => {
+  const title = safeText(value, secrets);
+  return title.trim() && !UNSAFE_ACTIVITY_TITLE.test(title) ? title : undefined;
+};
 function activityReleaseTitles(evidence: unknown, secrets: readonly string[]): Map<string, string[]> {
   const titles = new Map<string, string[]>();
   if (!Array.isArray(evidence)) return titles;
@@ -144,8 +149,8 @@ function activityReleaseTitles(evidence: unknown, secrets: readonly string[]): M
     if (typeof entry.candidateId !== 'string' || !Array.isArray(entry.observations)) continue;
     const found = entry.observations.flatMap(observation => {
       if (!observation || typeof observation !== 'object' || typeof (observation as { title?: unknown }).title !== 'string') return [];
-      const title = safeText((observation as { title: string }).title, secrets);
-      return title.trim() ? [title] : [];
+      const title = activityTitle((observation as { title: string }).title, secrets);
+      return title ? [title] : [];
     });
     if (found.length) titles.set(entry.candidateId, [...new Set(found)]);
   }
@@ -1111,7 +1116,7 @@ export class SearchRuntime {
     const matches = downloadKey ? candidates.filter(item => item.child.physicalKey === downloadKey) : candidates;
     if (downloadKey && !matches.length) return;
     const found = matches.map(item => {
-      const childTitle = item.child.title?.trim() ? safeText(item.child.title, secrets) : undefined;
+      const childTitle = item.child.title ? activityTitle(item.child.title, secrets) : undefined;
       const titles = (childTitle ? [childTitle] : titlesFor(item.child.candidateId)).filter(title => title.trim().length > 0);
       return { ...item, titles };
     });

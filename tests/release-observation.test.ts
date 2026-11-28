@@ -39,6 +39,20 @@ describe('release observation sanitization', () => {
     expect(title).not.toContain('secret');
   });
 
+  it('removes a quoted exact magnet URI before a quote can truncate it', () => {
+    const hash = 'a'.repeat(40);
+    const magnet = `magnet:?xt=urn:btih:${hash}&dn="Show"&tr=https://tracker.invalid/announce?passkey=secret`;
+    const release = releaseSchema.parse({
+      guid: 'guid', indexerId: 1, indexer: 'Index', title: `Show ${magnet}`,
+      publishDate: '', protocol: 'torrent', infoHash: hash, magnetUrl: magnet,
+    });
+    const title = safeReleaseObservation(release).title;
+    expect(title).toBe('Show [private link]');
+    expect(title).not.toContain(hash);
+    expect(title).not.toContain('passkey');
+    expect(title).not.toContain('secret');
+  });
+
   it('removes a locator-valued guid before generic truncation', () => {
     const hash = 'a'.repeat(40);
     const magnet = `magnet:?xt=urn:btih:${hash}&dn=Some Show&tr=https://tracker.invalid/announce?passkey=secret`;

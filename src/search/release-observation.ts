@@ -28,14 +28,37 @@ export function safeReleaseObservation(r: Release, secrets: string[] = [], inclu
   const byLength = (a: string, b: string) => b.length - a.length;
   const knownLocators = [r.downloadUrl, r.magnetUrl, ...(isLocator(r.guid) ? [r.guid] : [])]
     .filter((value): value is string => !!value).sort(byLength);
-  const spacedLocators = knownLocators.filter(value => /\s/u.test(value));
   const knownSecrets = secrets.filter(value => value.length > 0).sort(byLength);
   const hashRun = r.infoHash ? new RegExp(`[0-9a-f]*${escapeRegExp(r.infoHash)}[0-9a-f]*`, 'giu') : undefined;
+  const removeLocators = (value: string) => {
+    const spans: Array<{ start: number; end: number }> = [];
+    for (const match of value.matchAll(new RegExp(PRIVATE_LINK.source, PRIVATE_LINK.flags))) {
+      if (match.index !== undefined) spans.push({ start: match.index, end: match.index + match[0].length });
+    }
+    for (const locator of knownLocators) {
+      let index = value.indexOf(locator);
+      while (index >= 0) {
+        spans.push({ start: index, end: index + locator.length });
+        index = value.indexOf(locator, index + locator.length);
+      }
+    }
+    spans.sort((a, b) => a.start - b.start || b.end - a.end);
+    const merged: Array<{ start: number; end: number }> = [];
+    for (const span of spans) {
+      const last = merged.at(-1);
+      if (last && span.start <= last.end) last.end = Math.max(last.end, span.end);
+      else merged.push({ ...span });
+    }
+    let result = '', cursor = 0;
+    for (const span of merged) {
+      result += value.slice(cursor, span.start) + '[private link]';
+      cursor = span.end;
+    }
+    return result + value.slice(cursor);
+  };
   const removeExact = (value: string, known: readonly string[], replacement: string) => known.reduce((text, item) => text.split(item).join(replacement), value);
   const clean = (value: string) => {
-    const withoutSpacedLocators = removeExact(value, spacedLocators, '[private link]');
-    const withoutLinks = withoutSpacedLocators.replace(PRIVATE_LINK, '[private link]');
-    const withoutLocators = removeExact(withoutLinks, knownLocators, '[private link]');
+    const withoutLocators = removeLocators(value);
     const withoutSecrets = removeExact(withoutLocators, knownSecrets, '[redacted]');
     const withoutGuid = r.guid && !isLocator(r.guid) ? withoutSecrets.split(r.guid).join('[redacted]') : withoutSecrets;
     return safeText(hashRun ? withoutGuid.replace(hashRun, '[private identifier]') : withoutGuid, privateValues);

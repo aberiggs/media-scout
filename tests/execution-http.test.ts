@@ -283,16 +283,18 @@ describe('execution API through real Prowlarr HTTP adapter',()=>{
   });
 
   it('correlates a committed release by its full original torrent name when the title contains a hash',async()=>{
-    const hash='f'.repeat(64),title=`Show_${hash}Extended`;
-    const f=await fixture('accept',false,false,{releaseTitles:[title,`Other_${'e'.repeat(64)}`],releaseHashes:[hash,'e'.repeat(64)]});
+    const hash1='f'.repeat(64),hash2='e'.repeat(64),title1=`Show_E${hash1}.1080p`,title2=`Show_${hash2}Extended`;
+    const f=await fixture('accept',false,false,{releaseTitles:[title1,title2],releaseHashes:[hash1,hash2]});
     const confirmation=await f.runtime.prepareExecution({searchId:f.searchId,planId:'plan-one',version:2,candidateIds:f.candidateIds,downloadClientId:7});
     await f.runtime.commitExecution({confirmationId:confirmation.confirmationId,searchId:f.searchId,planId:'plan-one',version:2,idempotencyKey:'full-name-key'});
-    const response=await f.app.inject(`/api/v2/activity?downloadName=${encodeURIComponent(title)}`);
-    expect(response.statusCode).toBe(200);
-    const items=response.json().items as Array<{searchId:string;downloads:Array<{candidateId:string;title?:string;outcome:string}>}>;
-    expect(items).toHaveLength(1);
-    expect(items[0]!.downloads).toEqual(expect.arrayContaining([expect.objectContaining({candidateId:'candidate-a',title:'Show_[private identifier]Extended',outcome:'submitted'})]));
-    expect(response.body).not.toContain(hash);
+    const query=(name:string)=>f.app.inject(`/api/v2/activity?downloadName=${encodeURIComponent(name)}`);
+    const leading=await query(title1),trailing=await query(title2);
+    expect(leading.statusCode).toBe(200);expect(trailing.statusCode).toBe(200);
+    const leadingItems=leading.json().items as Array<{downloads:Array<{candidateId:string;title?:string}>}>,trailingItems=trailing.json().items as Array<{downloads:Array<{candidateId:string;title?:string}>}>;
+    expect(leadingItems).toHaveLength(1);expect(trailingItems).toHaveLength(1);
+    expect(leadingItems[0]!.downloads).toEqual(expect.arrayContaining([expect.objectContaining({candidateId:'candidate-a',title:'Show_[private identifier].1080p',outcome:'submitted'})]));
+    expect(trailingItems[0]!.downloads).toEqual(expect.arrayContaining([expect.objectContaining({candidateId:'candidate-b',title:'Show_[private identifier]xtended',outcome:'submitted'})]));
+    expect(leading.body).not.toContain(hash1);expect(trailing.body).not.toContain(hash2);
   });
   it('uses and displays the configured default category when direct category mappings are absent',async()=>{
     const f=await fixture();

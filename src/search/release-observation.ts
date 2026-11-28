@@ -11,13 +11,12 @@ export interface CandidateObservation {
 
 const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const PRIVATE_LINK = /(?:https?:\/\/|magnet:\?)[^\s"<>]+/giu;
-const PRIVATE_HASH = /(?<![0-9a-f])(?:[0-9a-f]{64}|[0-9a-f]{40})/giu;
 const PRIVATE_HEX_RUN = /(?<![0-9a-f])[\da-f]{32,}(?![0-9a-f])/giu;
+const isLocator = (value: string): boolean => /^(?:https?:\/\/|magnet:\?)/iu.test(value);
 /** Sanitize display/model text; private locators remain only in candidate storage. */
 export function safeText(value: string, secrets: readonly string[] = [], multiline = false): string {
   const scrubbed = secrets.filter(secret => secret.length > 0).reduce((text, secret) => text.split(secret).join('[redacted]'), value);
   return scrubbed.replace(PRIVATE_LINK, '[private link]')
-    .replace(PRIVATE_HASH, '[private identifier]')
     .replace(PRIVATE_HEX_RUN, '[private identifier]')
     .replace(multiline ? /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu : /[\u0000-\u001f\u007f]/gu, ' ');
 }
@@ -26,20 +25,20 @@ export function physicalRelease(release: Pick<Release, 'infoHash' | 'indexerId' 
 }
 export function safeReleaseObservation(r: Release, secrets: string[] = [], includeCategories = false): CandidateObservation {
   const privateValues = [...secrets, r.guid, r.downloadUrl ?? '', r.magnetUrl ?? '', r.infoHash ?? ''];
-  const knownHash = r.infoHash ? new RegExp(escapeRegExp(r.infoHash), 'giu') : undefined;
-  const knownLocators = [r.downloadUrl, r.magnetUrl].filter((value): value is string => !!value);
-  const knownHashes = r.infoHash ? [r.infoHash] : [];
+  const byLength = (a: string, b: string) => b.length - a.length;
+  const knownLocators = [r.downloadUrl, r.magnetUrl, ...(isLocator(r.guid) ? [r.guid] : [])]
+    .filter((value): value is string => !!value).sort(byLength);
+  const spacedLocators = knownLocators.filter(value => /\s/u.test(value));
+  const knownSecrets = secrets.filter(value => value.length > 0).sort(byLength);
+  const hashRun = r.infoHash ? new RegExp(`[0-9a-f]*${escapeRegExp(r.infoHash)}[0-9a-f]*`, 'giu') : undefined;
   const removeExact = (value: string, known: readonly string[], replacement: string) => known.reduce((text, item) => text.split(item).join(replacement), value);
-  const preLink = [
-    ...knownLocators.map(value => ({ value, replacement: '[private link]' })),
-    ...secrets.filter(value => value.length > 0).map(value => ({ value, replacement: '[redacted]' })),
-  ].sort((a, b) => b.value.length - a.value.length);
   const clean = (value: string) => {
-    const withoutKnown = preLink.reduce((text, item) => text.split(item.value).join(item.replacement), value);
-    const withoutLinks = withoutKnown.replace(PRIVATE_LINK, '[private link]');
-    const withoutGuid = r.guid ? withoutLinks.split(r.guid).join('[redacted]') : withoutLinks;
-    const withoutHashes = removeExact(withoutGuid, knownHashes, '[private identifier]');
-    return safeText(knownHash ? withoutHashes.replace(knownHash, '[private identifier]') : withoutHashes, privateValues);
+    const withoutSpacedLocators = removeExact(value, spacedLocators, '[private link]');
+    const withoutLinks = withoutSpacedLocators.replace(PRIVATE_LINK, '[private link]');
+    const withoutLocators = removeExact(withoutLinks, knownLocators, '[private link]');
+    const withoutSecrets = removeExact(withoutLocators, knownSecrets, '[redacted]');
+    const withoutGuid = r.guid && !isLocator(r.guid) ? withoutSecrets.split(r.guid).join('[redacted]') : withoutSecrets;
+    return safeText(hashRun ? withoutGuid.replace(hashRun, '[private identifier]') : withoutGuid, privateValues);
   };
   return { title: clean(r.title), indexer: clean(r.indexer), size: r.size, seeders: r.seeders,
     leechers: r.leechers, grabs: r.grabs, age: r.age, protocol: r.protocol, indexerFlags: r.indexerFlags.map(clean),

@@ -19,7 +19,7 @@ import Database from 'better-sqlite3';
 const cleanups:Array<()=>Promise<void>>=[];
 afterEach(async()=>{for(const close of cleanups.splice(0))await close();});
 
-async function fixture(postMode:'accept'|'reject'|'timeout'|'hang'|'second-reject'|'delay-first'|'cache-miss'|'generic-404'|'second-cache-miss'='accept',dryRun=false,disableGrab=false,options:{databasePath?:string;httpTimeoutMs?:number;automation?:boolean}={}) {
+async function fixture(postMode:'accept'|'reject'|'timeout'|'hang'|'second-reject'|'delay-first'|'cache-miss'|'generic-404'|'second-cache-miss'='accept',dryRun=false,disableGrab=false,options:{databasePath?:string;httpTimeoutMs?:number;automation?:boolean;releaseTitles?:string[];releaseHashes?:string[]}={}) {
   const posts:Array<unknown>=[];
   let clientName='TV client',defaultCategory='tv',categoryMappings:Array<{clientCategory:string;categories:number[]}>=[{clientCategory:'tv',categories:[5000]},{clientCategory:'anime',categories:[5010]}];
   let currentTime=Date.now(), releaseDelayedPost:(()=>void)|undefined, signalPost!:()=>void;
@@ -64,7 +64,8 @@ async function fixture(postMode:'accept'|'reject'|'timeout'|'hang'|'second-rejec
   }
   const source=createHash('sha256').update(`prowlarr\0${url}\0private-key`).digest('hex');
   candidateIds.forEach((candidateId,index)=>{
-    const release=releaseSchema.parse({guid:`guid-${index}`,indexerId:5,indexer:'Indexer',title:`Title ${index} guid-${index}`,publishDate:'2026-01-01T00:00:00Z',protocol:'torrent',downloadUrl:`https://private.invalid/${index}`,size:1000,age:0,categories:[{id:index===0?5000:5999,name:index===0?'TV':'Anime'}]});
+    const title=options.releaseTitles?.[index]??`Title ${index} guid-${index}`, infoHash=options.releaseHashes?.[index];
+    const release=releaseSchema.parse({guid:`guid-${index}`,indexerId:5,indexer:'Indexer',title,publishDate:'2026-01-01T00:00:00Z',protocol:'torrent',downloadUrl:`https://private.invalid/${index}`,size:1000,age:0,categories:[{id:index===0?5000:5999,name:index===0?'TV':'Anime'}],...(infoHash?{infoHash}:{})});
     runtime.store.addCandidate({searchId,candidateId,safe:{candidateId,observations:[]},privateData:{release,physicalKey:physicalRelease(release),sourceFingerprint:source},expiresAt:Date.now()+300_000});
   });
   return {app,runtime,posts,searchId,candidateIds,setClientName:(name:string)=>{clientName=name;},setDefaultCategory:(category:string)=>{defaultCategory=category;},setCategoryMappings:(mappings:typeof categoryMappings)=>{categoryMappings=mappings;},changeSourceOnNextClientList:()=>{changeSourceOnNextClientList=true;},holdNextClientList:()=>new Promise<()=>void>(resolve=>{holdNextClientList=resolve;}),postSeen,releaseDelayedPost:()=>releaseDelayedPost?.(),advance:(ms:number)=>{currentTime+=ms;},now:()=>currentTime};
@@ -273,8 +274,42 @@ describe('execution API through real Prowlarr HTTP adapter',()=>{
     expect(JSON.stringify(first.json())).not.toContain('private.invalid');
     expect((await f.app.inject(`/api/v2/searches/${f.searchId}`)).json().receipts).toHaveLength(1);
     expect((await f.app.inject('/api/v2/activity')).json().items[0].submission.outcome).toBe('submitted');
+    const activityItems = (await f.app.inject('/api/v2/activity?downloadName=title%201')).json().items;
+    expect(activityItems).toHaveLength(1);
+    expect(activityItems[0].downloads).toEqual(expect.arrayContaining([
+      expect.objectContaining({ candidateId: 'candidate-a', title: 'Title 0 [redacted]', outcome: 'submitted' }),
+      expect.objectContaining({ candidateId: 'candidate-b', title: 'Title 1 [redacted]', outcome: 'submitted' }),
+    ]));
   });
 
+  it('correlates a committed release by its full original torrent name when the title contains a hash',async()=>{
+    const hash1='f'.repeat(64),hash2='e'.repeat(64),title1=`Show_E${hash1}.1080p`,title2=`Show_${hash2}Extended`;
+    const f=await fixture('accept',false,false,{releaseTitles:[title1,title2],releaseHashes:[hash1,hash2]});
+    const confirmation=await f.runtime.prepareExecution({searchId:f.searchId,planId:'plan-one',version:2,candidateIds:f.candidateIds,downloadClientId:7});
+    await f.runtime.commitExecution({confirmationId:confirmation.confirmationId,searchId:f.searchId,planId:'plan-one',version:2,idempotencyKey:'full-name-key'});
+    const query=(name:string)=>f.app.inject(`/api/v2/activity?downloadName=${encodeURIComponent(name)}`);
+    const leading=await query(title1),trailing=await query(title2);
+    expect(leading.statusCode).toBe(200);expect(trailing.statusCode).toBe(200);
+    const leadingItems=leading.json().items as Array<{downloads:Array<{candidateId:string;title?:string}>}>,trailingItems=trailing.json().items as Array<{downloads:Array<{candidateId:string;title?:string}>}>;
+    expect(leadingItems).toHaveLength(1);expect(trailingItems).toHaveLength(1);
+    expect(leadingItems[0]!.downloads).toEqual(expect.arrayContaining([expect.objectContaining({candidateId:'candidate-a',title:'Show_[private identifier].1080p',outcome:'submitted'})]));
+    expect(trailingItems[0]!.downloads).toEqual(expect.arrayContaining([expect.objectContaining({candidateId:'candidate-b',title:'Show_[private identifier]xtended',outcome:'submitted'})]));
+    expect(leading.body).not.toContain(hash1);expect(trailing.body).not.toContain(hash2);
+  });
+  it('keeps a safely redacted execution title with punctuation after the hash',async()=>{
+    const hash='a'.repeat(64),hash2='b'.repeat(64),title=`Show_${hash}: Extended Edition`,title2=`Show_${hash2}? Extended Edition`;
+    const f=await fixture('accept',false,false,{releaseTitles:[title,title2],releaseHashes:[hash,hash2]});
+    const confirmation=await f.runtime.prepareExecution({searchId:f.searchId,planId:'plan-one',version:2,candidateIds:f.candidateIds,downloadClientId:7});
+    await f.runtime.commitExecution({confirmationId:confirmation.confirmationId,searchId:f.searchId,planId:'plan-one',version:2,idempotencyKey:'colon-title-key'});
+    const query=(name:string)=>f.app.inject(`/api/v2/activity?downloadName=${encodeURIComponent(name)}`);
+    const colon=await query(title),question=await query(title2);
+    expect(colon.statusCode).toBe(200);expect(question.statusCode).toBe(200);
+    const colonItems=colon.json().items as Array<{downloads:Array<{candidateId:string;title?:string;outcome:string}>}>,questionItems=question.json().items as Array<{downloads:Array<{candidateId:string;title?:string;outcome:string}>}>;
+    expect(colonItems).toHaveLength(1);expect(questionItems).toHaveLength(1);
+    expect(colonItems[0]!.downloads).toEqual(expect.arrayContaining([expect.objectContaining({candidateId:'candidate-a',title:'Show_[private identifier]: Extended Edition',outcome:'submitted'})]));
+    expect(questionItems[0]!.downloads).toEqual(expect.arrayContaining([expect.objectContaining({candidateId:'candidate-b',title:'Show_[private identifier]? Extended Edition',outcome:'submitted'})]));
+    expect(colon.body).not.toContain(hash);expect(question.body).not.toContain(hash2);
+  });
   it('uses and displays the configured default category when direct category mappings are absent',async()=>{
     const f=await fixture();
     f.setCategoryMappings([]);

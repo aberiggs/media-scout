@@ -4,6 +4,8 @@ import { createSearchMcpServer } from '../src/search/mcp';
 import { SearchRuntime, type SearchRuntimeOptions } from '../src/search/runtime';
 import { openSearchStore } from '../src/search/store';
 import { defaultSettings } from '../src/search/settings';
+import { physicalRelease } from '../src/search/release-observation';
+import { releaseSchema } from '../src/types/prowlarr';
 
 let client: Client | undefined;
 let transport: InMemoryTransport | undefined;
@@ -59,5 +61,16 @@ describe('search MCP adapter', () => {
     for (const args of [{ kind: 'invalid' }, { createdAtFrom: 'not-a-date' }, { createdAtFrom: '2026-02-01T00:00:00Z', createdAtTo: '2026-01-01T00:00:00Z' }]) {
       expect((await mcp.callTool({ name: 'ma_activity_v2', arguments: args })).isError).toBe(true);
     }
+  });
+
+  it('filters Activity by a submitted download name or torrent info hash', async () => {
+    const mcp = await connect(), now = Date.now();
+    const release = releaseSchema.parse({ guid: 'mcp-guid', indexerId: 1, indexer: 'Index', title: 'Example S01E01 1080p', publishDate: '', protocol: 'torrent', infoHash: 'd'.repeat(40) });
+    runtime!.store.createSearch({ searchId: 'download', prompt: JSON.stringify({ version: 3, prompt: 'Find Example' }), status: 'matched', createdAt: now, result: { version: 1, status: 'matched', candidateEvidence: [{ candidateId: 'candidate', observations: [{ title: release.title, indexer: 'Index', size: 1, seeders: 1, leechers: 0, grabs: 0, age: 1, protocol: 'torrent', indexerFlags: [] }] }], counts: { decisions: 1, searches: 1, candidates: 1 } } });
+    expect(runtime!.store.createExecution({ id: 'mcp-execution', key: 'mcp-key', hash: 'mcp-hash', searchId: 'download', planId: 'download', version: 2, payload: {}, children: [{ candidateId: 'candidate', physicalKey: physicalRelease(release), state: 'submitted' }], owner: 'worker', now, leaseUntil: now + 30_000 })).toBe('created');
+    const text = (result: Awaited<ReturnType<typeof mcp.callTool>>) => JSON.parse((result.content as Array<{ text: string }>)[0]!.text);
+    expect(text(await mcp.callTool({ name: 'ma_activity_v2', arguments: { downloadName: 's01e01 1080p' } }))).toMatchObject({ total: 1, items: [{ searchId: 'download', downloads: [{ candidateId: 'candidate', title: 'Example S01E01 1080p', outcome: 'submitted' }] }] });
+    expect(text(await mcp.callTool({ name: 'ma_activity_v2', arguments: { downloadId: 'D'.repeat(40) } }))).toMatchObject({ total: 1, items: [{ searchId: 'download' }] });
+    expect((await mcp.callTool({ name: 'ma_activity_v2', arguments: { downloadId: 'not-a-hash' } })).isError).toBe(true);
   });
 });

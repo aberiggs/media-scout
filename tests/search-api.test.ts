@@ -6,6 +6,7 @@ import { SearchRuntime, type RuntimeClients } from '../src/search/runtime';
 import { openSearchStore } from '../src/search/store';
 import { defaultSettings } from '../src/search/settings';
 import { releaseSchema } from '../src/types/prowlarr';
+import { physicalRelease } from '../src/search/release-observation';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -366,6 +367,106 @@ describe('search-first HTTP contract', () => {
     const detail = await app.inject({ method: 'GET', url: '/api/v2/searches/long' });
     expect(detail.statusCode).toBe(200);
     expect(detail.json().prompt).toBe(long);
+  });
+  it('correlates Activity with submitted downloads by release name or torrent info hash', async () => {
+    const { app, runtime } = await fixture(), now = Date.now();
+    const release = releaseSchema.parse({ guid: 'download-guid', indexerId: 1, indexer: 'Index', title: 'Show 4 S01E01 1080p WEB-DL', publishDate: '', protocol: 'torrent', infoHash: 'a'.repeat(40) });
+    const rejected = { ...release, guid: 'rejected-guid', title: 'Show 4 S01E01 2160p WEB-DL', infoHash: 'b'.repeat(40) };
+    const evidence = (candidateId: string, title: string) => ({ candidateId, observations: [{ title, indexer: 'Index', size: 1, seeders: 1, leechers: 0, grabs: 0, age: 1, protocol: 'torrent', indexerFlags: [] }] });
+    runtime.store.createSearch({ searchId: 'download-match', prompt: JSON.stringify({ version: 3, prompt: 'Find Show 4 season 1' }), status: 'matched', createdAt: now, result: { version: 1, status: 'matched', candidateEvidence: [evidence('candidate-a', release.title), evidence('candidate-b', rejected.title)], counts: { decisions: 1, searches: 1, candidates: 2 } } });
+    runtime.store.setSetting('search-source:download-match', 'automation');
+    expect(runtime.store.createExecution({ id: 'download-execution', key: 'download-key', hash: 'download-hash', searchId: 'download-match', planId: 'download-match', version: 2, payload: {}, children: [{ candidateId: 'candidate-a', physicalKey: physicalRelease(release), state: 'submitted' }, { candidateId: 'candidate-b', physicalKey: physicalRelease(rejected), state: 'rejected' }], owner: 'worker', now, leaseUntil: now + 30_000 })).toBe('created');
+    expect(runtime.store.finishExecution('download-execution', 'worker', now, 'partial', null)).toBe(true);
+    const byName = await app.inject('/api/v2/activity?downloadName=show%204%20s01e01%201080p');
+    expect(byName.statusCode).toBe(200);
+    expect(byName.json()).toMatchObject({ total: 1, items: [{ searchId: 'download-match', prompt: 'Find Show 4 season 1', downloads: [{ executionId: 'download-execution', candidateId: 'candidate-a', title: 'Show 4 S01E01 1080p WEB-DL', outcome: 'submitted' }] }] });
+    expect((await app.inject('/api/v2/activity?downloadName=Show%204%20S01E01%201080p%20WEB-DL%20copy')).json()).toMatchObject({ total: 1, items: [{ searchId: 'download-match' }] });
+    expect((await app.inject(`/api/v2/activity?downloadId=${'A'.repeat(40)}`)).json()).toMatchObject({ total: 1, items: [{ searchId: 'download-match' }] });
+    expect((await app.inject(`/api/v2/activity?downloadId=${'a'.repeat(40)}`)).json()).toMatchObject({ total: 1, items: [{ searchId: 'download-match' }] });
+    expect((await app.inject(`/api/v2/activity?downloadId=${'b'.repeat(40)}`)).json()).toMatchObject({ total: 0, items: [] });
+    expect((await app.inject('/api/v2/activity?downloadName=2160p')).json()).toMatchObject({ total: 0, items: [] });
+    expect((await app.inject('/api/v2/activity?downloadName=1080p&status=no-match')).json()).toMatchObject({ total: 0, items: [] });
+    expect((await app.inject('/api/v2/activity?downloadId=not-an-info-hash')).statusCode).toBe(400);
+    expect((await app.inject('/api/v2/activity?downloadId=')).statusCode).toBe(400);
+    expect((await app.inject('/api/v2/activity?downloadName=')).statusCode).toBe(400);
+    expect((await app.inject('/api/v2/activity?downloadName=%20')).statusCode).toBe(400);
+    expect((await app.inject('/api/v2/searches/download-match')).json()).toMatchObject({ prompt: 'Find Show 4 season 1', receipts: [{ children: [{ candidateId: 'candidate-a', outcome: 'submitted' }, { candidateId: 'candidate-b', outcome: 'rejected' }] }] });
+  });
+  it('prefers the grabbed release title on new executions over candidate evidence', async () => {
+    const { app, runtime } = await fixture(), now = Date.now();
+    runtime.store.createSearch({ searchId: 'grabbed-title', prompt: JSON.stringify({ version: 3, prompt: 'Find the film' }), status: 'matched', createdAt: now, result: { version: 1, status: 'matched', candidateEvidence: [{ candidateId: 'candidate', observations: [{ title: 'Indexer listing title', indexer: 'Index', size: 1, seeders: 1, leechers: 0, grabs: 0, age: 1, protocol: 'torrent', indexerFlags: [] }] }], counts: { decisions: 1, searches: 1, candidates: 1 } } });
+    expect(runtime.store.createExecution({ id: 'grabbed-execution', key: 'grabbed-key', hash: 'grabbed-hash', searchId: 'grabbed-title', planId: 'grabbed-title', version: 2, payload: {}, children: [{ candidateId: 'candidate', physicalKey: 'physical', title: 'Grabbed release name', state: 'submitted' }], owner: 'worker', now, leaseUntil: now + 30_000 })).toBe('created');
+    expect((await app.inject('/api/v2/activity?downloadName=grabbed%20release')).json()).toMatchObject({ total: 1, items: [{ searchId: 'grabbed-title', downloads: [{ title: 'Grabbed release name', outcome: 'submitted' }] }] });
+    expect((await app.inject('/api/v2/activity?downloadName=indexer%20listing')).json()).toMatchObject({ total: 0, items: [] });
+  });
+  it('does not let a blank stored release title match every download name', async () => {
+    const { app, runtime } = await fixture(), now = Date.now(), hash = 'c'.repeat(40);
+    const release = releaseSchema.parse({ guid: 'blank-guid', indexerId: 1, indexer: 'Index', title: '   ', publishDate: '', protocol: 'torrent', infoHash: hash });
+    runtime.store.createSearch({ searchId: 'blank-title', prompt: JSON.stringify({ version: 3, prompt: 'Find the film' }), status: 'matched', createdAt: now, result: { version: 1, status: 'matched', candidateEvidence: [{ candidateId: 'candidate', observations: [{ title: '   ', indexer: 'Index', size: 1, seeders: 1, leechers: 0, grabs: 0, age: 1, protocol: 'torrent', indexerFlags: [] }] }], counts: { decisions: 1, searches: 1, candidates: 1 } } });
+    expect(runtime.store.createExecution({ id: 'blank-execution', key: 'blank-key', hash: 'blank-hash', searchId: 'blank-title', planId: 'blank-title', version: 2, payload: {}, children: [{ candidateId: 'candidate', physicalKey: physicalRelease(release), state: 'submitted' }], owner: 'worker', now, leaseUntil: now + 30_000 })).toBe('created');
+    expect((await app.inject('/api/v2/activity?downloadName=unrelated-torrent')).json()).toMatchObject({ total: 0, items: [] });
+    const byHash = (await app.inject(`/api/v2/activity?downloadId=${hash}`)).json();
+    expect(byHash).toMatchObject({ total: 1, items: [{ searchId: 'blank-title', downloads: [{ candidateId: 'candidate', outcome: 'submitted' }] }] });
+    expect(byHash.items[0].downloads[0]).not.toHaveProperty('title');
+  });
+  it('redacts a known info hash from projected download titles', async () => {
+    const { app, runtime } = await fixture(), now = Date.now(), hash = 'd'.repeat(40), leaked = `Show_${hash.toUpperCase()}.1080p`;
+    const release = releaseSchema.parse({ guid: 'redaction-guid', indexerId: 1, indexer: 'Index', title: leaked, publishDate: '', protocol: 'torrent', infoHash: hash });
+    runtime.store.createSearch({ searchId: 'redaction', prompt: JSON.stringify({ version: 3, prompt: 'Find the show' }), status: 'matched', createdAt: now, result: { version: 1, status: 'matched', candidateEvidence: [{ candidateId: 'candidate', observations: [{ title: leaked, indexer: 'Index', size: 1, seeders: 1, leechers: 0, grabs: 0, age: 1, protocol: 'torrent', indexerFlags: [] }] }], counts: { decisions: 1, searches: 1, candidates: 1 } } });
+    expect(runtime.store.createExecution({ id: 'redaction-execution', key: 'redaction-key', hash: 'redaction-hash', searchId: 'redaction', planId: 'redaction', version: 2, payload: {}, children: [{ candidateId: 'candidate', physicalKey: physicalRelease(release), title: leaked, state: 'submitted' }], owner: 'worker', now, leaseUntil: now + 30_000 })).toBe('created');
+    const response = await app.inject('/api/v2/activity');
+    expect(response.body.toLowerCase()).not.toContain(hash);
+    expect(response.body).not.toContain(hash.toUpperCase());
+    expect(response.json().items[0].downloads[0].title).toBe('Show_[private identifier].1080p');
+    expect((await app.inject(`/api/v2/activity?downloadName=${encodeURIComponent(leaked)}`)).json()).toMatchObject({ total: 1, items: [{ searchId: 'redaction' }] });
+    expect((await app.inject('/api/v2/activity?downloadName=identifier')).json()).toMatchObject({ total: 0, items: [] });
+  });
+  it('does not treat redaction placeholders as searchable title text', async () => {
+    const { app, runtime } = await fixture(), now = Date.now(), hash = 'a'.repeat(40);
+    runtime.store.createSearch({ searchId: 'placeholder-only', prompt: JSON.stringify({ version: 3, prompt: 'Find placeholder' }), status: 'matched', createdAt: now, result: { version: 1, status: 'matched', counts: { decisions: 1, searches: 1, candidates: 1 } } });
+    expect(runtime.store.createExecution({ id: 'placeholder-execution', key: 'placeholder-key', hash: 'placeholder-hash', searchId: 'placeholder-only', planId: 'placeholder-only', version: 2, payload: {}, children: [{ candidateId: 'candidate', physicalKey: 'physical', title: '[private identifier]', state: 'submitted' }], owner: 'worker', now, leaseUntil: now + 30_000 })).toBe('created');
+    expect((await app.inject('/api/v2/activity?downloadName=identifier')).json()).toMatchObject({ total: 0, items: [] });
+    expect((await app.inject(`/api/v2/activity?downloadName=${encodeURIComponent(`Show_${hash}.1080p`)}`)).json()).toMatchObject({ total: 0, items: [] });
+  });
+  it('projects only sending, submitted, and uncertain children as downloads', async () => {
+    const { app, runtime } = await fixture(), now = Date.now();
+    const states = ['prepared', 'sending', 'submitted', 'rejected', 'uncertain', 'not-attempted', 'dry-run'] as const;
+    runtime.store.createSearch({ searchId: 'states', prompt: JSON.stringify({ version: 3, prompt: 'Find states' }), status: 'matched', createdAt: now, result: { version: 1, status: 'matched', counts: { decisions: 1, searches: 1, candidates: states.length } } });
+    expect(runtime.store.createExecution({ id: 'states-execution', key: 'states-key', hash: 'states-hash', searchId: 'states', planId: 'states', version: 2, payload: {}, children: states.map(state => ({ candidateId: `candidate-${state}`, physicalKey: `physical-${state}`, title: `Title ${state}`, state })), owner: 'worker', now, leaseUntil: now + 30_000 })).toBe('created');
+    const downloads = (await app.inject('/api/v2/activity')).json().items[0].downloads as Array<{ outcome: string }>;
+    expect(downloads.map(download => download.outcome).sort()).toEqual(['sending', 'submitted', 'uncertain']);
+    for (const state of ['prepared', 'rejected', 'not-attempted', 'dry-run']) {
+      expect((await app.inject(`/api/v2/activity?downloadName=${encodeURIComponent(`Title ${state}`)}`)).json()).toMatchObject({ total: 0, items: [] });
+    }
+  });
+  it('redacts long legacy hex runs even without an execution title', async () => {
+    const { app, runtime } = await fixture(), now = Date.now(), hash = 'b'.repeat(64), legacyTitle = `Show_${hash}Extended`;
+    const release = releaseSchema.parse({ guid: 'legacy-long-guid', indexerId: 1, indexer: 'Index', title: legacyTitle, publishDate: '', protocol: 'torrent', infoHash: hash });
+    runtime.store.createSearch({ searchId: 'legacy-long', prompt: JSON.stringify({ version: 3, prompt: 'Find legacy' }), status: 'matched', createdAt: now, result: { version: 1, status: 'matched', candidateEvidence: [{ candidateId: 'candidate', observations: [{ title: legacyTitle, indexer: 'Index', size: 1, seeders: 1, leechers: 0, grabs: 0, age: 1, protocol: 'torrent', indexerFlags: [] }] }], counts: { decisions: 1, searches: 1, candidates: 1 } } });
+    expect(runtime.store.createExecution({ id: 'legacy-long-execution', key: 'legacy-long-key', hash: 'legacy-long-hash', searchId: 'legacy-long', planId: 'legacy-long', version: 2, payload: {}, children: [{ candidateId: 'candidate', physicalKey: physicalRelease(release), state: 'submitted' }], owner: 'worker', now, leaseUntil: now + 30_000 })).toBe('created');
+    const response = await app.inject(`/api/v2/activity?downloadId=${hash}`);
+    expect(response.statusCode).toBe(200);
+    expect(response.body).not.toContain(hash);
+    const downloads = response.json().items[0].downloads as Array<{ title?: string }>;
+    expect(downloads[0]?.title).toContain('[private identifier]');
+    expect(downloads[0]?.title).not.toContain(hash);
+  });
+  it.each([
+    'Show [redacted]/download/123?apikey=private-passkey',
+    'Show [redacted]download/123?apikey=private-passkey',
+    'Show [private link] Show&tr=https%3A%2F%2Ftracker.invalid%2Fannounce%3Fpasskey%3Dprivate-passkey',
+    'Show [private link] Show&ws=https%3A%2F%2Fwebseed.invalid%2Ffile%3Ftoken%3Dprivate-passkey',
+  ])('omits unsafe legacy Activity titles while keeping hash correlation (%s)', async unsafeTitle => {
+    const { app, runtime } = await fixture(), now = Date.now(), hash = '8'.repeat(40);
+    const release = releaseSchema.parse({ guid: 'legacy-unsafe-guid', indexerId: 1, indexer: 'Index', title: 'Show', publishDate: '', protocol: 'torrent', infoHash: hash });
+    runtime.store.createSearch({ searchId: 'legacy-unsafe', prompt: JSON.stringify({ version: 3, prompt: 'Find legacy unsafe' }), status: 'matched', createdAt: now, result: { version: 1, status: 'matched', candidateEvidence: [{ candidateId: 'candidate', observations: [{ title: unsafeTitle, indexer: 'Index', size: 1, seeders: 1, leechers: 0, grabs: 0, age: 1, protocol: 'torrent', indexerFlags: [] }] }], counts: { decisions: 1, searches: 1, candidates: 1 } } });
+    expect(runtime.store.createExecution({ id: 'legacy-unsafe-execution', key: 'legacy-unsafe-key', hash: 'legacy-unsafe-hash', searchId: 'legacy-unsafe', planId: 'legacy-unsafe', version: 2, payload: {}, children: [{ candidateId: 'candidate', physicalKey: physicalRelease(release), state: 'submitted' }], owner: 'worker', now, leaseUntil: now + 30_000 })).toBe('created');
+    const response = await app.inject(`/api/v2/activity?downloadId=${hash}`);
+    expect(response.statusCode).toBe(200);
+    expect(response.body).not.toContain('private-passkey');
+    const downloads = response.json().items[0].downloads as Array<{ title?: string }>;
+    expect(downloads[0]).not.toHaveProperty('title');
+    expect((await app.inject('/api/v2/activity?downloadName=Show')).json()).toMatchObject({ total: 0, items: [] });
   });
   it('keeps research MCP credentials out of API reads and stores disabled connections without probing', async () => {
     const store = openSearchStore(':memory:');

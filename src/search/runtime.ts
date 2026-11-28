@@ -31,8 +31,9 @@ export interface SearchRuntimeOptions {
   clients?: (settings: Settings) => RuntimeClients;
   initialSettings?: Settings;
 }
-export interface ActivityQuery { limit?: number; offset?: number; q?: string; status?: string; source?: 'manual' | 'automation' | 'arr'; kind?: 'tv' | 'movie' | 'other'; createdAtFrom?: string; createdAtTo?: string }
-export interface ActivityItem { searchId: string; prompt: string; status: string; createdAt: string; finishedAt?: string; source: 'manual' | 'automation' | 'arr'; kind?: 'tv' | 'movie'; counts?: AgentSearchResult['counts']; submission?: { outcome: string; outcomes?: Array<{candidateId:string;outcome:string}> } }
+export interface ActivityQuery { limit?: number; offset?: number; q?: string; status?: string; source?: 'manual' | 'automation' | 'arr'; kind?: 'tv' | 'movie' | 'other'; createdAtFrom?: string; createdAtTo?: string; downloadId?: string; downloadName?: string }
+export interface ActivityDownload { executionId: string; candidateId: string; title?: string; outcome: string }
+export interface ActivityItem { searchId: string; prompt: string; status: string; createdAt: string; finishedAt?: string; source: 'manual' | 'automation' | 'arr'; kind?: 'tv' | 'movie'; counts?: AgentSearchResult['counts']; submission?: { outcome: string; outcomes?: Array<{candidateId:string;outcome:string}> }; downloads?: ActivityDownload[] }
 export type AcquisitionStatus='queued'|'running'|'pending'|'submitted'|'partial'|'rejected'|'uncertain'|'dry-run'|'not-attempted'|'interrupted';
 export interface EffectiveCategory { effectiveCategory:string|null;categoryRouting:'direct'|'configured-mapping'|'default-category';categoryNote:string;releaseCategoryIds:number[] }
 export interface ExecutionConfirmation { confirmationId:string; searchId:string; planId:string; version:number; expiresAt:string; client:{id:number;name:string;protocol:string;defaultCategory:string|null;configuredCategories:Array<{clientCategory:string|null;categories:number[]|null}>}; dryRun:boolean; children:Array<{candidateId:string;title:string}&EffectiveCategory> }
@@ -128,6 +129,22 @@ function activityPromptPreview(prompt: string): string {
     if (count < ACTIVITY_PROMPT_LIMIT) end += character.length;
   }
   return prompt;
+}
+/** Release states that may have created a download; rejected, dry-run, and unsent children did not. */
+const ACTIVITY_DOWNLOAD_STATES = new Set(['sending', 'submitted', 'uncertain']);
+const activityDownloadKey = (value: string): string => createHash('sha256').update(value.trim().toLocaleLowerCase()).digest('hex');
+function activityReleaseTitles(evidence: unknown): Map<string, string[]> {
+  const titles = new Map<string, string[]>();
+  if (!Array.isArray(evidence)) return titles;
+  for (const raw of evidence) {
+    if (!raw || typeof raw !== 'object') continue;
+    const entry = raw as { candidateId?: unknown; observations?: unknown };
+    if (typeof entry.candidateId !== 'string' || !Array.isArray(entry.observations)) continue;
+    const found = entry.observations.flatMap(observation => observation && typeof observation === 'object' && typeof (observation as { title?: unknown }).title === 'string'
+      ? [(observation as { title: string }).title] : []);
+    if (found.length) titles.set(entry.candidateId, [...new Set(found)]);
+  }
+  return titles;
 }
 const SAFE_INTERNAL_ERRORS = new Set([
   'runtime-closed', 'daemon-mcp-unavailable', 'search-ownership-lost',
@@ -490,7 +507,7 @@ export class SearchRuntime {
     let total = 0;
     for (const record of this.store.listSearches(10000, false)) {
       if ((from !== undefined && record.createdAt < from) || (to !== undefined && record.createdAt > to)) continue;
-      const item = this.activityItem(record, secrets, term);
+      const item = this.activityItem(record, secrets, term, query);
       if (!item) continue;
       const kind = item.kind;
       if ((query.status && item.status !== query.status && item.submission?.outcome !== query.status) ||
@@ -667,7 +684,7 @@ export class SearchRuntime {
     const settings=this.getSettings(),secrets=[settings.integrations.prowlarr.apiKey,settings.integrations.prowlarr.url];
     const payload={confirmationId:input.confirmationId,searchId:input.searchId,planId:input.planId,version:input.version,sourceFingerprint:bound.snapshot.source,client:bound.snapshot.client,clientName:safeText(bound.snapshot.client.name,secrets),defaultCategory:bound.snapshot.client.defaultCategory==null?null:safeText(bound.snapshot.client.defaultCategory,secrets),configuredCategories:this.publicCategoryMap(bound.snapshot.client,secrets),dryRun:bound.snapshot.dryRun,candidateIds:bound.candidates.map(c=>c.candidateId),...(automation?{automationMediaKey:automation.mediaKey}:{})};
     const hash=requestHash;
-    const owner=randomUUID(), id=randomUUID(), now=this.clock(), children=bound.candidates.map(c=>({candidateId:c.candidateId,physicalKey:c.physicalKey,state:'prepared' as const,effectiveCategory:c.effectiveCategory,categoryRouting:c.categoryRouting,categoryNote:c.categoryNote,releaseCategoryIds:c.releaseCategoryIds}));
+    const owner=randomUUID(), id=randomUUID(), now=this.clock(), children=bound.candidates.map(c=>({candidateId:c.candidateId,physicalKey:c.physicalKey,title:c.title,state:'prepared' as const,effectiveCategory:c.effectiveCategory,categoryRouting:c.categoryRouting,categoryNote:c.categoryNote,releaseCategoryIds:c.releaseCategoryIds}));
     const begin=this.store.createExecution({id,key:input.idempotencyKey,hash,searchId:input.searchId,planId:input.planId,version:input.version,payload:{...payload,boundReleases:bound.candidates.map(c=>c.release)},children,owner,now,leaseUntil:now+30_000,guardAutomationManual:automationManual},this.clock);
     if(begin==='conflict') throw new Error('idempotency-conflict');
     if(begin==='busy') throw new Error('physical-release-busy');
@@ -1070,12 +1087,34 @@ export class SearchRuntime {
     try{return await operation;}finally{this.executionOperations.delete(operation);}
   }
 
-  private activityItem(record: SearchRecord, secrets: readonly string[], term?: string): ActivityItem | undefined {
+  private activityItem(record: SearchRecord, secrets: readonly string[], term?: string, query: Pick<ActivityQuery, 'downloadId' | 'downloadName'> = {}): ActivityItem | undefined {
     const stored = readStoredPrompt(record.prompt);
     const prompt = safeText(savedPromptText(stored), secrets, true);
     if (term && !prompt.toLocaleLowerCase().includes(term)) return;
     const result = record.result as Pick<AgentSearchResult, 'counts'> | undefined;
-    const execution=this.store.executionsForSearch(record.searchId).at(-1);
+    const executions = this.store.executionsForSearch(record.searchId);
+    const execution = executions.at(-1);
+    let evidenceTitles: Map<string, string[]> | undefined;
+    const titlesFor = (candidateId: string): string[] => {
+      evidenceTitles ??= activityReleaseTitles((this.store.getSearch(record.searchId)?.result as { candidateEvidence?: unknown } | undefined)?.candidateEvidence);
+      return evidenceTitles.get(candidateId) ?? [];
+    };
+    const found = executions.flatMap(row => row.children
+      .filter(child => ACTIVITY_DOWNLOAD_STATES.has(child.state))
+      .map(child => ({ executionId: row.id, child, titles: child.title ? [child.title] : titlesFor(child.candidateId) })));
+    if (query.downloadName) {
+      const needle = query.downloadName.toLocaleLowerCase();
+      const matchesName = (title: string) => {
+        const value = title.toLocaleLowerCase();
+        return value.includes(needle) || needle.includes(value);
+      };
+      if (!found.some(item => item.titles.some(matchesName))) return;
+    }
+    if (query.downloadId) {
+      const key = activityDownloadKey(query.downloadId);
+      if (!found.some(item => item.child.physicalKey === key)) return;
+    }
+    const downloads: ActivityDownload[] = found.map(item => ({ executionId: item.executionId, candidateId: item.child.candidateId, ...(item.titles[0] === undefined ? {} : { title: item.titles[0] }), outcome: item.child.state }));
     const event = !execution ? (this.store.getEvents(record.searchId) as Array<{type:string;data?:ActivityItem['submission']}>).findLast(e => e.type === 'submission') : undefined;
     const submission = execution ? {outcome:execution.outcome,outcomes:execution.children.map(c=>({candidateId:c.candidateId,outcome:c.state}))} : event?.data;
     const oldContext = stored.context && typeof stored.context === 'object' ? stored.context as {kind?:unknown} : undefined;
@@ -1083,7 +1122,7 @@ export class SearchRuntime {
     const media = stored.kind ?? oldContext?.kind ?? oldRequest?.kind;
     const kind = media === 'tv' || media === 'show' ? 'tv' : media === 'movie' ? 'movie' : undefined;
     const savedSource = this.store.getSetting(`search-source:${record.searchId}`);
-    return { searchId: record.searchId, prompt: activityPromptPreview(prompt), status: record.status, createdAt: new Date(record.createdAt).toISOString(), ...(record.finishedAt === undefined ? {} : { finishedAt: new Date(record.finishedAt).toISOString() }), source: savedSource === 'automation' || savedSource === 'arr' ? savedSource : 'manual', ...(kind ? { kind } : {}), ...(result?.counts ? { counts: result.counts } : {}), ...(submission ? { submission: { outcome: submission.outcome, outcomes: submission.outcomes } } : {}) };
+    return { searchId: record.searchId, prompt: activityPromptPreview(prompt), status: record.status, createdAt: new Date(record.createdAt).toISOString(), ...(record.finishedAt === undefined ? {} : { finishedAt: new Date(record.finishedAt).toISOString() }), source: savedSource === 'automation' || savedSource === 'arr' ? savedSource : 'manual', ...(kind ? { kind } : {}), ...(result?.counts ? { counts: result.counts } : {}), ...(submission ? { submission: { outcome: submission.outcome, outcomes: submission.outcomes } } : {}), ...(downloads.length ? { downloads } : {}) };
   }
   private clients(settings: Settings): RuntimeClients {
     if (this.options.clients) return this.options.clients(settings);

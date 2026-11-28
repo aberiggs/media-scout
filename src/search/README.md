@@ -85,7 +85,13 @@ require a fresh search. Historical Arr-only and
 API acquisition searches cannot be manually submitted.
 Confirmation always requires an explicit download-client choice.
 Activity filters accept search statuses and submission/execution outcomes, including
-`partial` and `not-attempted`.
+`partial` and `not-attempted`. `downloadName` matches release titles for
+submitted or possibly submitted downloads case-insensitively, allowing either side
+to contain the other; `downloadId` matches a torrent info hash (40 or 64 hex
+characters). A matching item includes `downloads` with the execution, candidate,
+release title, and outcome. Use its `searchId` with `GET /api/v2/searches/:id` for
+the full prompt and plan. Rejected, dry-run, and unsent candidates are not downloads,
+and correlation expires with Activity history.
 Activity prompt previews are capped at 240 Unicode code points; `q` still searches
 the full stored prompt, while search detail retains its exact text.
 

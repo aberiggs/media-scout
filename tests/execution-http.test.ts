@@ -273,6 +273,12 @@ describe('execution API through real Prowlarr HTTP adapter',()=>{
     expect(JSON.stringify(first.json())).not.toContain('private.invalid');
     expect((await f.app.inject(`/api/v2/searches/${f.searchId}`)).json().receipts).toHaveLength(1);
     expect((await f.app.inject('/api/v2/activity')).json().items[0].submission.outcome).toBe('submitted');
+    const activityItems = (await f.app.inject('/api/v2/activity?downloadName=title%201')).json().items;
+    expect(activityItems).toHaveLength(1);
+    expect(activityItems[0].downloads).toEqual(expect.arrayContaining([
+      expect.objectContaining({ candidateId: 'candidate-a', title: 'Title 0 [redacted]', outcome: 'submitted' }),
+      expect.objectContaining({ candidateId: 'candidate-b', title: 'Title 1 [redacted]', outcome: 'submitted' }),
+    ]));
   });
 
   it('uses and displays the configured default category when direct category mappings are absent',async()=>{

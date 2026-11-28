@@ -6,6 +6,7 @@ import { SearchRuntime, type RuntimeClients } from '../src/search/runtime';
 import { openSearchStore } from '../src/search/store';
 import { defaultSettings } from '../src/search/settings';
 import { releaseSchema } from '../src/types/prowlarr';
+import { physicalRelease } from '../src/search/release-observation';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -366,6 +367,35 @@ describe('search-first HTTP contract', () => {
     const detail = await app.inject({ method: 'GET', url: '/api/v2/searches/long' });
     expect(detail.statusCode).toBe(200);
     expect(detail.json().prompt).toBe(long);
+  });
+  it('correlates Activity with submitted downloads by release name or torrent info hash', async () => {
+    const { app, runtime } = await fixture(), now = Date.now();
+    const release = releaseSchema.parse({ guid: 'download-guid', indexerId: 1, indexer: 'Index', title: 'Show 4 S01E01 1080p WEB-DL', publishDate: '', protocol: 'torrent', infoHash: 'a'.repeat(40) });
+    const rejected = { ...release, guid: 'rejected-guid', title: 'Show 4 S01E01 2160p WEB-DL', infoHash: 'b'.repeat(40) };
+    const evidence = (candidateId: string, title: string) => ({ candidateId, observations: [{ title, indexer: 'Index', size: 1, seeders: 1, leechers: 0, grabs: 0, age: 1, protocol: 'torrent', indexerFlags: [] }] });
+    runtime.store.createSearch({ searchId: 'download-match', prompt: JSON.stringify({ version: 3, prompt: 'Find Show 4 season 1' }), status: 'matched', createdAt: now, result: { version: 1, status: 'matched', candidateEvidence: [evidence('candidate-a', release.title), evidence('candidate-b', rejected.title)], counts: { decisions: 1, searches: 1, candidates: 2 } } });
+    runtime.store.setSetting('search-source:download-match', 'automation');
+    expect(runtime.store.createExecution({ id: 'download-execution', key: 'download-key', hash: 'download-hash', searchId: 'download-match', planId: 'download-match', version: 2, payload: {}, children: [{ candidateId: 'candidate-a', physicalKey: physicalRelease(release), state: 'submitted' }, { candidateId: 'candidate-b', physicalKey: physicalRelease(rejected), state: 'rejected' }], owner: 'worker', now, leaseUntil: now + 30_000 })).toBe('created');
+    expect(runtime.store.finishExecution('download-execution', 'worker', now, 'partial', null)).toBe(true);
+    const byName = await app.inject('/api/v2/activity?downloadName=show%204%20s01e01%201080p');
+    expect(byName.statusCode).toBe(200);
+    expect(byName.json()).toMatchObject({ total: 1, items: [{ searchId: 'download-match', prompt: 'Find Show 4 season 1', downloads: [{ executionId: 'download-execution', candidateId: 'candidate-a', title: 'Show 4 S01E01 1080p WEB-DL', outcome: 'submitted' }] }] });
+    expect((await app.inject('/api/v2/activity?downloadName=Show%204%20S01E01%201080p%20WEB-DL%20copy')).json()).toMatchObject({ total: 1, items: [{ searchId: 'download-match' }] });
+    expect((await app.inject(`/api/v2/activity?downloadId=${'A'.repeat(40)}`)).json()).toMatchObject({ total: 1, items: [{ searchId: 'download-match' }] });
+    expect((await app.inject(`/api/v2/activity?downloadId=${'a'.repeat(40)}`)).json()).toMatchObject({ total: 1, items: [{ searchId: 'download-match' }] });
+    expect((await app.inject(`/api/v2/activity?downloadId=${'b'.repeat(40)}`)).json()).toMatchObject({ total: 0, items: [] });
+    expect((await app.inject('/api/v2/activity?downloadName=2160p')).json()).toMatchObject({ total: 0, items: [] });
+    expect((await app.inject('/api/v2/activity?downloadName=1080p&status=no-match')).json()).toMatchObject({ total: 0, items: [] });
+    expect((await app.inject('/api/v2/activity?downloadId=not-an-info-hash')).statusCode).toBe(400);
+    expect((await app.inject('/api/v2/activity?downloadName=%20')).statusCode).toBe(400);
+    expect((await app.inject('/api/v2/searches/download-match')).json()).toMatchObject({ prompt: 'Find Show 4 season 1', receipts: [{ children: [{ candidateId: 'candidate-a', outcome: 'submitted' }, { candidateId: 'candidate-b', outcome: 'rejected' }] }] });
+  });
+  it('prefers the grabbed release title on new executions over candidate evidence', async () => {
+    const { app, runtime } = await fixture(), now = Date.now();
+    runtime.store.createSearch({ searchId: 'grabbed-title', prompt: JSON.stringify({ version: 3, prompt: 'Find the film' }), status: 'matched', createdAt: now, result: { version: 1, status: 'matched', candidateEvidence: [{ candidateId: 'candidate', observations: [{ title: 'Indexer listing title', indexer: 'Index', size: 1, seeders: 1, leechers: 0, grabs: 0, age: 1, protocol: 'torrent', indexerFlags: [] }] }], counts: { decisions: 1, searches: 1, candidates: 1 } } });
+    expect(runtime.store.createExecution({ id: 'grabbed-execution', key: 'grabbed-key', hash: 'grabbed-hash', searchId: 'grabbed-title', planId: 'grabbed-title', version: 2, payload: {}, children: [{ candidateId: 'candidate', physicalKey: 'physical', title: 'Grabbed release name', state: 'submitted' }], owner: 'worker', now, leaseUntil: now + 30_000 })).toBe('created');
+    expect((await app.inject('/api/v2/activity?downloadName=grabbed%20release')).json()).toMatchObject({ total: 1, items: [{ searchId: 'grabbed-title', downloads: [{ title: 'Grabbed release name', outcome: 'submitted' }] }] });
+    expect((await app.inject('/api/v2/activity?downloadName=indexer%20listing')).json()).toMatchObject({ total: 0, items: [] });
   });
   it('keeps research MCP credentials out of API reads and stores disabled connections without probing', async () => {
     const store = openSearchStore(':memory:');

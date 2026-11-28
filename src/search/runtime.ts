@@ -505,12 +505,13 @@ export class SearchRuntime {
     const offset = Math.max(0, query.offset ?? 0);
     const secrets = promptSecrets(this.getSettings());
     const term = query.q?.toLocaleLowerCase();
+    const downloadKey = query.downloadId ? activityDownloadKey(query.downloadId) : undefined;
     const from = query.createdAtFrom ? Date.parse(query.createdAtFrom) : undefined, to = query.createdAtTo ? Date.parse(query.createdAtTo) : undefined;
     const items: ActivityItem[] = [];
     let total = 0;
     for (const record of this.store.listSearches(10000, false)) {
       if ((from !== undefined && record.createdAt < from) || (to !== undefined && record.createdAt > to)) continue;
-      const item = this.activityItem(record, secrets, term, query);
+      const item = this.activityItem(record, secrets, term, query, downloadKey);
       if (!item) continue;
       const kind = item.kind;
       if ((query.status && item.status !== query.status && item.submission?.outcome !== query.status) ||
@@ -1090,7 +1091,7 @@ export class SearchRuntime {
     try{return await operation;}finally{this.executionOperations.delete(operation);}
   }
 
-  private activityItem(record: SearchRecord, secrets: readonly string[], term?: string, query: Pick<ActivityQuery, 'downloadId' | 'downloadName'> = {}): ActivityItem | undefined {
+  private activityItem(record: SearchRecord, secrets: readonly string[], term?: string, query: Pick<ActivityQuery, 'downloadId' | 'downloadName'> = {}, downloadKey?: string): ActivityItem | undefined {
     const stored = readStoredPrompt(record.prompt);
     const prompt = safeText(savedPromptText(stored), secrets, true);
     if (term && !prompt.toLocaleLowerCase().includes(term)) return;
@@ -1102,7 +1103,6 @@ export class SearchRuntime {
       evidenceTitles ??= activityReleaseTitles((this.store.getSearch(record.searchId)?.result as { candidateEvidence?: unknown } | undefined)?.candidateEvidence, secrets);
       return evidenceTitles.get(candidateId) ?? [];
     };
-    const downloadKey = query.downloadId ? activityDownloadKey(query.downloadId) : undefined;
     const candidates = executions.flatMap(row => row.children
       .filter(child => ACTIVITY_DOWNLOAD_STATES.has(child.state))
       .map(child => ({ executionId: row.id, child })));
@@ -1114,7 +1114,8 @@ export class SearchRuntime {
       return { ...item, titles };
     });
     if (query.downloadName) {
-      const needle = query.downloadName.toLocaleLowerCase();
+      const needle = safeText(query.downloadName, secrets).toLocaleLowerCase();
+      if (!needle.replace(/\[private identifier\]|\[private link\]|\[redacted\]/gu, '').trim()) return;
       const matchesName = (title: string) => {
         const value = title.toLocaleLowerCase();
         return value.includes(needle) || needle.includes(value);

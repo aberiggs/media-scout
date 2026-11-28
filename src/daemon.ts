@@ -205,7 +205,7 @@ export async function buildApp(stack: Stack, options: { webRoot?: string } = {})
     return value ?? reply.code(404).send({ error: 'Search not found' });
   });
   app.get('/api/v2/activity', async request => {
-    const raw = Object.fromEntries(Object.entries(request.query as Record<string, unknown>).filter(([, value]) => value !== ''));
+    const raw = Object.fromEntries(Object.entries(request.query as Record<string, unknown>).filter(([key, value]) => value !== '' || key === 'downloadId' || key === 'downloadName'));
     return runtime.activity(activityQuery.parse(raw));
   });
   app.get('/api/v2/download-clients', async () => ({ items: await runtime.downloadClients() }));

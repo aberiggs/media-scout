@@ -12,8 +12,24 @@ describe('release observation sanitization', () => {
     expect(safeReleaseObservation(release).title).toBe('Show_[private identifier].1080p');
   });
 
-  it('redacts unknown hex identifiers adjacent to underscores', () => {
+  it('removes whole locators before hash redaction so trailing credentials do not survive', () => {
+    const hash = 'a'.repeat(40);
+    const release = releaseSchema.parse({
+      guid: 'guid', indexerId: 1, indexer: 'Index', title: `Show https://tracker.invalid/${hash}?passkey=secret`,
+      publishDate: '', protocol: 'torrent', infoHash: hash,
+    });
+    const title = safeReleaseObservation(release).title;
+    expect(title).toBe('Show [private link]');
+    expect(title).not.toContain(hash);
+    expect(title).not.toContain('passkey');
+    expect(title).not.toContain('secret');
+  });
+
+  it('redacts unknown hex identifiers adjacent to underscores and longer hex runs', () => {
     expect(safeText(`Show_${'e'.repeat(40)}.1080p`)).toBe('Show_[private identifier].1080p');
+    const longRun = safeText(`Show_${'a'.repeat(64)}Extended`);
+    expect(longRun).not.toContain('a'.repeat(64));
+    expect(longRun).toContain('[private identifier]');
     expect(safeText('Show 1080p WEB-DL')).toBe('Show 1080p WEB-DL');
   });
 });

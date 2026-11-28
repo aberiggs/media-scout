@@ -419,6 +419,14 @@ describe('search-first HTTP contract', () => {
     expect(response.body).not.toContain(hash.toUpperCase());
     expect(response.json().items[0].downloads[0].title).toBe('Show_[private identifier].1080p');
     expect((await app.inject(`/api/v2/activity?downloadName=${encodeURIComponent(leaked)}`)).json()).toMatchObject({ total: 1, items: [{ searchId: 'redaction' }] });
+    expect((await app.inject('/api/v2/activity?downloadName=identifier')).json()).toMatchObject({ total: 0, items: [] });
+  });
+  it('does not treat redaction placeholders as searchable title text', async () => {
+    const { app, runtime } = await fixture(), now = Date.now(), hash = 'a'.repeat(40);
+    runtime.store.createSearch({ searchId: 'placeholder-only', prompt: JSON.stringify({ version: 3, prompt: 'Find placeholder' }), status: 'matched', createdAt: now, result: { version: 1, status: 'matched', counts: { decisions: 1, searches: 1, candidates: 1 } } });
+    expect(runtime.store.createExecution({ id: 'placeholder-execution', key: 'placeholder-key', hash: 'placeholder-hash', searchId: 'placeholder-only', planId: 'placeholder-only', version: 2, payload: {}, children: [{ candidateId: 'candidate', physicalKey: 'physical', title: '[private identifier]', state: 'submitted' }], owner: 'worker', now, leaseUntil: now + 30_000 })).toBe('created');
+    expect((await app.inject('/api/v2/activity?downloadName=identifier')).json()).toMatchObject({ total: 0, items: [] });
+    expect((await app.inject(`/api/v2/activity?downloadName=${encodeURIComponent(`Show_${hash}.1080p`)}`)).json()).toMatchObject({ total: 0, items: [] });
   });
   it('projects only sending, submitted, and uncertain children as downloads', async () => {
     const { app, runtime } = await fixture(), now = Date.now();

@@ -25,6 +25,20 @@ describe('release observation sanitization', () => {
     expect(title).not.toContain('secret');
   });
 
+  it('removes an exact magnet URI before its embedded spaces can truncate it', () => {
+    const hash = 'a'.repeat(40);
+    const magnet = `magnet:?xt=urn:btih:${hash}&dn=Some Show&tr=https://tracker.invalid/announce?passkey=secret`;
+    const release = releaseSchema.parse({
+      guid: 'guid', indexerId: 1, indexer: 'Index', title: `Show ${magnet}`,
+      publishDate: '', protocol: 'torrent', infoHash: hash, magnetUrl: magnet,
+    });
+    const title = safeReleaseObservation(release).title;
+    expect(title).toBe('Show [private link]');
+    expect(title).not.toContain(hash);
+    expect(title).not.toContain('passkey');
+    expect(title).not.toContain('secret');
+  });
+
   it('redacts unknown hex identifiers adjacent to underscores and longer hex runs', () => {
     expect(safeText(`Show_${'e'.repeat(40)}.1080p`)).toBe('Show_[private identifier].1080p');
     const longRun = safeText(`Show_${'a'.repeat(64)}Extended`);

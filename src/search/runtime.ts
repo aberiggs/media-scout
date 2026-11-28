@@ -133,6 +133,8 @@ function activityPromptPreview(prompt: string): string {
 /** Release states that may have created a download; rejected, dry-run, and unsent children did not. */
 const ACTIVITY_DOWNLOAD_STATES = new Set(['sending', 'submitted', 'uncertain']);
 const activityDownloadKey = (value: string): string => createHash('sha256').update(value.trim().toLocaleLowerCase()).digest('hex');
+const ACTIVITY_REDACTION = /\[private identifier\]|\[private link\]|\[redacted\]/gu;
+const activityMatchText = (value: string): string => value.toLocaleLowerCase().replace(ACTIVITY_REDACTION, '').replace(/\s+/gu, ' ').trim();
 function activityReleaseTitles(evidence: unknown, secrets: readonly string[]): Map<string, string[]> {
   const titles = new Map<string, string[]>();
   if (!Array.isArray(evidence)) return titles;
@@ -1114,11 +1116,11 @@ export class SearchRuntime {
       return { ...item, titles };
     });
     if (query.downloadName) {
-      const needle = safeText(query.downloadName, secrets).toLocaleLowerCase();
-      if (!needle.replace(/\[private identifier\]|\[private link\]|\[redacted\]/gu, '').trim()) return;
+      const needle = activityMatchText(safeText(query.downloadName, secrets));
+      if (!needle) return;
       const matchesName = (title: string) => {
-        const value = title.toLocaleLowerCase();
-        return value.includes(needle) || needle.includes(value);
+        const value = activityMatchText(title);
+        return value.length > 0 && (value.includes(needle) || needle.includes(value));
       };
       if (!found.some(item => item.titles.some(matchesName))) return;
     }

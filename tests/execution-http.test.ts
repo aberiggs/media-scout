@@ -19,7 +19,7 @@ import Database from 'better-sqlite3';
 const cleanups:Array<()=>Promise<void>>=[];
 afterEach(async()=>{for(const close of cleanups.splice(0))await close();});
 
-async function fixture(postMode:'accept'|'reject'|'timeout'|'hang'|'second-reject'|'delay-first'|'cache-miss'|'generic-404'|'second-cache-miss'='accept',dryRun=false,disableGrab=false,options:{databasePath?:string;httpTimeoutMs?:number;automation?:boolean}={}) {
+async function fixture(postMode:'accept'|'reject'|'timeout'|'hang'|'second-reject'|'delay-first'|'cache-miss'|'generic-404'|'second-cache-miss'='accept',dryRun=false,disableGrab=false,options:{databasePath?:string;httpTimeoutMs?:number;automation?:boolean;releaseTitles?:string[];releaseHashes?:string[]}={}) {
   const posts:Array<unknown>=[];
   let clientName='TV client',defaultCategory='tv',categoryMappings:Array<{clientCategory:string;categories:number[]}>=[{clientCategory:'tv',categories:[5000]},{clientCategory:'anime',categories:[5010]}];
   let currentTime=Date.now(), releaseDelayedPost:(()=>void)|undefined, signalPost!:()=>void;
@@ -64,7 +64,8 @@ async function fixture(postMode:'accept'|'reject'|'timeout'|'hang'|'second-rejec
   }
   const source=createHash('sha256').update(`prowlarr\0${url}\0private-key`).digest('hex');
   candidateIds.forEach((candidateId,index)=>{
-    const release=releaseSchema.parse({guid:`guid-${index}`,indexerId:5,indexer:'Indexer',title:`Title ${index} guid-${index}`,publishDate:'2026-01-01T00:00:00Z',protocol:'torrent',downloadUrl:`https://private.invalid/${index}`,size:1000,age:0,categories:[{id:index===0?5000:5999,name:index===0?'TV':'Anime'}]});
+    const title=options.releaseTitles?.[index]??`Title ${index} guid-${index}`, infoHash=options.releaseHashes?.[index];
+    const release=releaseSchema.parse({guid:`guid-${index}`,indexerId:5,indexer:'Indexer',title,publishDate:'2026-01-01T00:00:00Z',protocol:'torrent',downloadUrl:`https://private.invalid/${index}`,size:1000,age:0,categories:[{id:index===0?5000:5999,name:index===0?'TV':'Anime'}],...(infoHash?{infoHash}:{})});
     runtime.store.addCandidate({searchId,candidateId,safe:{candidateId,observations:[]},privateData:{release,physicalKey:physicalRelease(release),sourceFingerprint:source},expiresAt:Date.now()+300_000});
   });
   return {app,runtime,posts,searchId,candidateIds,setClientName:(name:string)=>{clientName=name;},setDefaultCategory:(category:string)=>{defaultCategory=category;},setCategoryMappings:(mappings:typeof categoryMappings)=>{categoryMappings=mappings;},changeSourceOnNextClientList:()=>{changeSourceOnNextClientList=true;},holdNextClientList:()=>new Promise<()=>void>(resolve=>{holdNextClientList=resolve;}),postSeen,releaseDelayedPost:()=>releaseDelayedPost?.(),advance:(ms:number)=>{currentTime+=ms;},now:()=>currentTime};
@@ -281,6 +282,18 @@ describe('execution API through real Prowlarr HTTP adapter',()=>{
     ]));
   });
 
+  it('correlates a committed release by its full original torrent name when the title contains a hash',async()=>{
+    const hash='f'.repeat(64),title=`Show_${hash}Extended`;
+    const f=await fixture('accept',false,false,{releaseTitles:[title,`Other_${'e'.repeat(64)}`],releaseHashes:[hash,'e'.repeat(64)]});
+    const confirmation=await f.runtime.prepareExecution({searchId:f.searchId,planId:'plan-one',version:2,candidateIds:f.candidateIds,downloadClientId:7});
+    await f.runtime.commitExecution({confirmationId:confirmation.confirmationId,searchId:f.searchId,planId:'plan-one',version:2,idempotencyKey:'full-name-key'});
+    const response=await f.app.inject(`/api/v2/activity?downloadName=${encodeURIComponent(title)}`);
+    expect(response.statusCode).toBe(200);
+    const items=response.json().items as Array<{searchId:string;downloads:Array<{candidateId:string;title?:string;outcome:string}>}>;
+    expect(items).toHaveLength(1);
+    expect(items[0]!.downloads).toEqual(expect.arrayContaining([expect.objectContaining({candidateId:'candidate-a',title:'Show_[private identifier]Extended',outcome:'submitted'})]));
+    expect(response.body).not.toContain(hash);
+  });
   it('uses and displays the configured default category when direct category mappings are absent',async()=>{
     const f=await fixture();
     f.setCategoryMappings([]);

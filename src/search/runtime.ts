@@ -133,15 +133,18 @@ function activityPromptPreview(prompt: string): string {
 /** Release states that may have created a download; rejected, dry-run, and unsent children did not. */
 const ACTIVITY_DOWNLOAD_STATES = new Set(['sending', 'submitted', 'uncertain']);
 const activityDownloadKey = (value: string): string => createHash('sha256').update(value.trim().toLocaleLowerCase()).digest('hex');
-function activityReleaseTitles(evidence: unknown): Map<string, string[]> {
+function activityReleaseTitles(evidence: unknown, secrets: readonly string[]): Map<string, string[]> {
   const titles = new Map<string, string[]>();
   if (!Array.isArray(evidence)) return titles;
   for (const raw of evidence) {
     if (!raw || typeof raw !== 'object') continue;
     const entry = raw as { candidateId?: unknown; observations?: unknown };
     if (typeof entry.candidateId !== 'string' || !Array.isArray(entry.observations)) continue;
-    const found = entry.observations.flatMap(observation => observation && typeof observation === 'object' && typeof (observation as { title?: unknown }).title === 'string'
-      ? [(observation as { title: string }).title] : []);
+    const found = entry.observations.flatMap(observation => {
+      if (!observation || typeof observation !== 'object' || typeof (observation as { title?: unknown }).title !== 'string') return [];
+      const title = safeText((observation as { title: string }).title, secrets);
+      return title.trim() ? [title] : [];
+    });
     if (found.length) titles.set(entry.candidateId, [...new Set(found)]);
   }
   return titles;
@@ -1096,12 +1099,20 @@ export class SearchRuntime {
     const execution = executions.at(-1);
     let evidenceTitles: Map<string, string[]> | undefined;
     const titlesFor = (candidateId: string): string[] => {
-      evidenceTitles ??= activityReleaseTitles((this.store.getSearch(record.searchId)?.result as { candidateEvidence?: unknown } | undefined)?.candidateEvidence);
+      evidenceTitles ??= activityReleaseTitles((this.store.getSearch(record.searchId)?.result as { candidateEvidence?: unknown } | undefined)?.candidateEvidence, secrets);
       return evidenceTitles.get(candidateId) ?? [];
     };
-    const found = executions.flatMap(row => row.children
+    const downloadKey = query.downloadId ? activityDownloadKey(query.downloadId) : undefined;
+    const candidates = executions.flatMap(row => row.children
       .filter(child => ACTIVITY_DOWNLOAD_STATES.has(child.state))
-      .map(child => ({ executionId: row.id, child, titles: child.title ? [child.title] : titlesFor(child.candidateId) })));
+      .map(child => ({ executionId: row.id, child })));
+    const matches = downloadKey ? candidates.filter(item => item.child.physicalKey === downloadKey) : candidates;
+    if (downloadKey && !matches.length) return;
+    const found = matches.map(item => {
+      const childTitle = item.child.title?.trim() ? safeText(item.child.title, secrets) : undefined;
+      const titles = (childTitle ? [childTitle] : titlesFor(item.child.candidateId)).filter(title => title.trim().length > 0);
+      return { ...item, titles };
+    });
     if (query.downloadName) {
       const needle = query.downloadName.toLocaleLowerCase();
       const matchesName = (title: string) => {
@@ -1109,10 +1120,6 @@ export class SearchRuntime {
         return value.includes(needle) || needle.includes(value);
       };
       if (!found.some(item => item.titles.some(matchesName))) return;
-    }
-    if (query.downloadId) {
-      const key = activityDownloadKey(query.downloadId);
-      if (!found.some(item => item.child.physicalKey === key)) return;
     }
     const downloads: ActivityDownload[] = found.map(item => ({ executionId: item.executionId, candidateId: item.child.candidateId, ...(item.titles[0] === undefined ? {} : { title: item.titles[0] }), outcome: item.child.state }));
     const event = !execution ? (this.store.getEvents(record.searchId) as Array<{type:string;data?:ActivityItem['submission']}>).findLast(e => e.type === 'submission') : undefined;

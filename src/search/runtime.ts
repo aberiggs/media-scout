@@ -134,7 +134,7 @@ function activityPromptPreview(prompt: string): string {
 const ACTIVITY_DOWNLOAD_STATES = new Set(['sending', 'submitted', 'uncertain']);
 const activityDownloadKey = (value: string): string => createHash('sha256').update(value.trim().toLocaleLowerCase()).digest('hex');
 const ACTIVITY_REDACTION = /\[private identifier\]|\[private link\]|\[redacted\]/gu;
-const UNSAFE_ACTIVITY_TITLE = /\[(?:redacted|private link|private identifier)\][/?#&%="':]/iu;
+const UNSAFE_ACTIVITY_TITLE = /\[(?:redacted|private link|private identifier)\][^\s]*(?:\/|[?&#](?:apikey|api[_-]?key|passkey|password|token|auth|sig|signature|secret|key|tr|xt)=)/iu;
 const activityMatchText = (value: string): string => value.toLocaleLowerCase().replace(ACTIVITY_REDACTION, '').replace(/\s+/gu, ' ').trim();
 const activityTitle = (value: string, secrets: readonly string[]): string | undefined => {
   const title = safeText(value, secrets);

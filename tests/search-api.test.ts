@@ -451,8 +451,11 @@ describe('search-first HTTP contract', () => {
     expect(downloads[0]?.title).toContain('[private identifier]');
     expect(downloads[0]?.title).not.toContain(hash);
   });
-  it('omits unsafe legacy Activity titles while keeping hash correlation', async () => {
-    const { app, runtime } = await fixture(), now = Date.now(), hash = '8'.repeat(40), unsafeTitle = 'Show [redacted]/download/123?apikey=private-passkey';
+  it.each([
+    'Show [redacted]/download/123?apikey=private-passkey',
+    'Show [redacted]download/123?apikey=private-passkey',
+  ])('omits unsafe legacy Activity titles while keeping hash correlation (%s)', async unsafeTitle => {
+    const { app, runtime } = await fixture(), now = Date.now(), hash = '8'.repeat(40);
     const release = releaseSchema.parse({ guid: 'legacy-unsafe-guid', indexerId: 1, indexer: 'Index', title: 'Show', publishDate: '', protocol: 'torrent', infoHash: hash });
     runtime.store.createSearch({ searchId: 'legacy-unsafe', prompt: JSON.stringify({ version: 3, prompt: 'Find legacy unsafe' }), status: 'matched', createdAt: now, result: { version: 1, status: 'matched', candidateEvidence: [{ candidateId: 'candidate', observations: [{ title: unsafeTitle, indexer: 'Index', size: 1, seeders: 1, leechers: 0, grabs: 0, age: 1, protocol: 'torrent', indexerFlags: [] }] }], counts: { decisions: 1, searches: 1, candidates: 1 } } });
     expect(runtime.store.createExecution({ id: 'legacy-unsafe-execution', key: 'legacy-unsafe-key', hash: 'legacy-unsafe-hash', searchId: 'legacy-unsafe', planId: 'legacy-unsafe', version: 2, payload: {}, children: [{ candidateId: 'candidate', physicalKey: physicalRelease(release), state: 'submitted' }], owner: 'worker', now, leaseUntil: now + 30_000 })).toBe('created');

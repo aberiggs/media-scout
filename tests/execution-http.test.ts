@@ -296,6 +296,20 @@ describe('execution API through real Prowlarr HTTP adapter',()=>{
     expect(trailingItems[0]!.downloads).toEqual(expect.arrayContaining([expect.objectContaining({candidateId:'candidate-b',title:'Show_[private identifier]xtended',outcome:'submitted'})]));
     expect(leading.body).not.toContain(hash1);expect(trailing.body).not.toContain(hash2);
   });
+  it('keeps a safely redacted execution title with punctuation after the hash',async()=>{
+    const hash='a'.repeat(64),hash2='b'.repeat(64),title=`Show_${hash}: Extended Edition`,title2=`Show_${hash2}? Extended Edition`;
+    const f=await fixture('accept',false,false,{releaseTitles:[title,title2],releaseHashes:[hash,hash2]});
+    const confirmation=await f.runtime.prepareExecution({searchId:f.searchId,planId:'plan-one',version:2,candidateIds:f.candidateIds,downloadClientId:7});
+    await f.runtime.commitExecution({confirmationId:confirmation.confirmationId,searchId:f.searchId,planId:'plan-one',version:2,idempotencyKey:'colon-title-key'});
+    const query=(name:string)=>f.app.inject(`/api/v2/activity?downloadName=${encodeURIComponent(name)}`);
+    const colon=await query(title),question=await query(title2);
+    expect(colon.statusCode).toBe(200);expect(question.statusCode).toBe(200);
+    const colonItems=colon.json().items as Array<{downloads:Array<{candidateId:string;title?:string;outcome:string}>}>,questionItems=question.json().items as Array<{downloads:Array<{candidateId:string;title?:string;outcome:string}>}>;
+    expect(colonItems).toHaveLength(1);expect(questionItems).toHaveLength(1);
+    expect(colonItems[0]!.downloads).toEqual(expect.arrayContaining([expect.objectContaining({candidateId:'candidate-a',title:'Show_[private identifier]: Extended Edition',outcome:'submitted'})]));
+    expect(questionItems[0]!.downloads).toEqual(expect.arrayContaining([expect.objectContaining({candidateId:'candidate-b',title:'Show_[private identifier]? Extended Edition',outcome:'submitted'})]));
+    expect(colon.body).not.toContain(hash);expect(question.body).not.toContain(hash2);
+  });
   it('uses and displays the configured default category when direct category mappings are absent',async()=>{
     const f=await fixture();
     f.setCategoryMappings([]);

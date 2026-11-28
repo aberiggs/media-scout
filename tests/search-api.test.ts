@@ -455,6 +455,7 @@ describe('search-first HTTP contract', () => {
     'Show [redacted]/download/123?apikey=private-passkey',
     'Show [redacted]download/123?apikey=private-passkey',
     'Show [private link] Show&tr=https%3A%2F%2Ftracker.invalid%2Fannounce%3Fpasskey%3Dprivate-passkey',
+    'Show [private link] Show&ws=https%3A%2F%2Fwebseed.invalid%2Ffile%3Ftoken%3Dprivate-passkey',
   ])('omits unsafe legacy Activity titles while keeping hash correlation (%s)', async unsafeTitle => {
     const { app, runtime } = await fixture(), now = Date.now(), hash = '8'.repeat(40);
     const release = releaseSchema.parse({ guid: 'legacy-unsafe-guid', indexerId: 1, indexer: 'Index', title: 'Show', publishDate: '', protocol: 'torrent', infoHash: hash });

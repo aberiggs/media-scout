@@ -135,10 +135,10 @@ const ACTIVITY_DOWNLOAD_STATES = new Set(['sending', 'submitted', 'uncertain']);
 const activityDownloadKey = (value: string): string => createHash('sha256').update(value.trim().toLocaleLowerCase()).digest('hex');
 const ACTIVITY_REDACTION = /\[private identifier\]|\[private link\]|\[redacted\]/gu;
 const ACTIVITY_MARKER = /\[(?:redacted|private link|private identifier)\]/iu;
-const ACTIVITY_CREDENTIAL_PARAM = /[?&#](?:apikey|api[_-]?key|passkey|password|token|auth|sig|signature|secret|key|tr|xt)=/iu;
+const ACTIVITY_LOCATOR_CONTINUATION = /(?:%3A%2F%2F|&[a-z0-9._-]+=|\?[a-z0-9._-]+=|%3F[a-z0-9._-]+%3D|%26[a-z0-9._-]+%3D)/iu;
 const UNSAFE_ACTIVITY_TITLE = /\[(?:redacted|private link|private identifier)\][^\s]*(?:\/|[?&#](?:apikey|api[_-]?key|passkey|password|token|auth|sig|signature|secret|key|tr|xt)=)/iu;
 const isUnsafeActivityTitle = (title: string): boolean =>
-  UNSAFE_ACTIVITY_TITLE.test(title) || (ACTIVITY_MARKER.test(title) && ACTIVITY_CREDENTIAL_PARAM.test(title));
+  UNSAFE_ACTIVITY_TITLE.test(title) || (ACTIVITY_MARKER.test(title) && ACTIVITY_LOCATOR_CONTINUATION.test(title));
 const activityMatchText = (value: string): string => value.toLocaleLowerCase().replace(ACTIVITY_REDACTION, '').replace(/\s+/gu, ' ').trim();
 const activityTitle = (value: string, secrets: readonly string[]): string | undefined => {
   const title = safeText(value, secrets);

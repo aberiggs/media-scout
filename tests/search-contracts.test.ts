@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { searchRequestSchema, searchStatusSchema } from '../src/search/contracts';
+import { searchRequestSchema, searchStatusSchema, activitySourceSchema } from '../src/search/contracts';
 
 describe('search request contract', () => {
   it('accepts only a prompt and rejects former fields and unknown fields', () => {
@@ -13,5 +13,7 @@ describe('search request contract', () => {
   it('distinguishes search status from downstream import', () => {
     expect(searchStatusSchema.safeParse('needs-input').success).toBe(true);
     expect(searchStatusSchema.safeParse('imported').success).toBe(false);
+    expect(activitySourceSchema.safeParse('acquisition').success).toBe(true);
+    expect(activitySourceSchema.safeParse('unknown').success).toBe(false);
   });
 });

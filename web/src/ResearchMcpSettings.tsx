@@ -93,7 +93,7 @@ export function ResearchMcpSettings() {
         {servers.length > 0 && <ul className="research-list">{servers.map(server => <li key={server.id} className="research-item">
           <div className="research-item-main">
             <strong>{server.name}</strong><span>{!server.enabled ? 'Disabled' : server.toolNames.length
-              ? `Connected · ${server.toolNames.length} ${server.toolNames.length === 1 ? 'tool' : 'tools'} available` : 'Edit and connect to load tools'}</span>
+              ? `Saved tools · ${server.toolNames.length} ${server.toolNames.length === 1 ? 'tool' : 'tools'}` : 'No saved tools; edit to connect'}</span>
             <code>{server.url}</code>{server.credentialConfigured && <span>Credential saved · value hidden</span>}
           </div>
           <div className="research-actions">

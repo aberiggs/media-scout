@@ -198,7 +198,7 @@ it('prepares and commits the complete semantic v2 release set and shows its rece
   assert.ok(screen.getByText('None configured; using the client default.'))
   fireEvent.click(screen.getByRole('button', { name: 'Run dry-run' }))
   assert.ok(await screen.findByText('Execution receipt'))
-  assert.ok(screen.getAllByText('dry-run').length > 0)
+  assert.ok(screen.getAllByText('Dry run').length > 0)
   const prepare = calls.find(call => call.url === '/api/v2/executions/prepare')
   assert.deepEqual(JSON.parse(String(prepare?.init?.body)), { searchId: 'v2', planId: 'plan-v2', version: 2, candidateIds: ['c1'], downloadClientId: 8 })
   const commit = calls.find(call => call.url === '/api/v2/executions/commit')
@@ -272,7 +272,7 @@ it('connects a research MCP from a pasted URL in one request', async () => {
   fireEvent.click(await screen.findByRole('button', { name: 'Add a research service' }))
   fireEvent.change(screen.getByLabelText('MCP URL'), { target: { value: 'https://research.example/mcp' } })
   fireEvent.click(screen.getByRole('button', { name: 'Connect' }))
-  assert.ok(await screen.findByText('Connected · 1 tool available'))
+  assert.ok(await screen.findByText('Saved tools · 1 tool'))
   const writes = calls.filter(call => call.init?.method === 'POST')
   assert.equal(writes.length, 1)
   assert.equal(writes[0]!.url, '/api/research-mcp')
@@ -534,11 +534,11 @@ it('starts with Search, submits a prompt without downloading, and displays selec
   render(<App />)
   assert.ok(await screen.findByRole('heading', { name: /Search/ }))
   assert.equal(screen.queryByRole('link', { name: 'Queue' }), null)
-  const nav = screen.getByRole('navigation', { name: 'Workspace' })
+  const nav = screen.getByRole('navigation', { name: 'Primary' })
   for (const label of ['Search', 'Activity', 'Automation', 'Settings']) assert.ok(within(nav).getByRole('link', { name: label }))
   assert.equal(screen.getByLabelText('What are you looking for?').getAttribute('aria-label'), 'What are you looking for?')
   assert.ok(screen.getByRole('complementary', { name: 'Search information' }))
-  assert.ok(screen.getAllByText(/Dry-run saved preference: on/)[0])
+  assert.ok(screen.getAllByText(/Dry run: on/)[0])
   fireEvent.change(screen.getByLabelText('What are you looking for?'), { target: { value: 'Find North Shore' } })
   fireEvent.click(screen.getByRole('button', { name: 'Search releases' }))
   await screen.findByText('Best evidence')
@@ -773,6 +773,28 @@ it('reloads an explicitly reopened history result when its ID is already selecte
   await waitFor(() => assert.equal(historyReads, 2))
 })
 
+it('generates missing Activity titles on request and reloads the list', async () => {
+  window.history.replaceState(null, '', '/#activity')
+  let labelPosts = 0, activityReads = 0
+  globalThis.fetch = async input => {
+    const url = String(input)
+    if (url === '/api/settings') return Response.json(env)
+    if (url === '/api/v2/activity/labels') { labelPosts++; return Response.json({ labeled: 2, remaining: 0 }) }
+    if (url.startsWith('/api/v2/activity')) {
+      activityReads++
+      return Response.json({ items: [{ searchId: 'a', prompt: 'Internal request', title: activityReads > 1 ? 'Readable title' : 'Acquisition search', status: 'matched', source: 'acquisition', createdAt: matched.createdAt }], total: 1, unlabeled: activityReads > 1 ? 0 : 2 })
+    }
+    return Response.json({ items: [] })
+  }
+  render(<App />)
+  assert.ok(await screen.findByText(/2 searches have no generated title/))
+  fireEvent.click(screen.getByRole('button', { name: 'Generate missing titles' }))
+  assert.ok(await screen.findByText('2 titles generated.'))
+  await waitFor(() => assert.equal(activityReads, 2))
+  assert.ok(screen.getByText('Readable title'))
+  assert.equal(labelPosts, 1)
+})
+
 it('filters Activity by media and inclusive local dates and offers every submission outcome', async () => {
   window.history.replaceState(null, '', '/#activity')
   const queries: URLSearchParams[] = []
@@ -796,7 +818,7 @@ it('filters Activity by media and inclusive local dates and offers every submiss
     assert.equal(query.get('offset'), '0')
   })
   const statuses = within(screen.getByLabelText('Status'))
-  for (const name of ['queued', 'rejected', 'partial', 'not-attempted', 'deferred']) assert.ok(statuses.queryByRole('option', { name }), `${name} is filterable`)
+  for (const name of ['Queued', 'Rejected', 'Partial', 'Not attempted', 'Deferred']) assert.ok(statuses.queryByRole('option', { name }), `${name} is filterable`)
 })
 
 it('renders all durable receipt children without incidental event data', async () => {
@@ -809,7 +831,7 @@ it('renders all durable receipt children without incidental event data', async (
   render(<SearchPage settings={defaults} searchId="life" searchRevision={1} onSearchStarted={() => {}} />)
   assert.ok(await screen.findByRole('heading', { name: 'Durable execution receipts' }))
   assert.equal(screen.getAllByRole('heading', { name: 'Execution receipt' }).length, 2)
-  assert.ok(screen.getByText('not-attempted'))
+  assert.ok(screen.getByText('Not attempted'))
   assert.ok(screen.getByText(/Prowlarr client default/))
   assert.ok(screen.getByText(/Configured category mapping/))
   assert.equal(screen.queryByRole('heading', { name: 'Automatic submission' }), null)
@@ -828,7 +850,7 @@ it('shows an unknown count while the initial Activity request is pending', async
   const rail = screen.getByRole('complementary', { name: 'Activity information' })
   assert.ok(within(rail).getByText('—'))
   assert.ok(within(rail).getByText('Count unavailable'))
-  assert.ok(screen.getByText(/— searches · Count unavailable/))
+  assert.match(document.querySelector('.ops-pagination')?.textContent ?? '', /Count unavailable/)
   assert.ok(screen.getByRole('button', { name: 'Next' }).hasAttribute('disabled'))
   finishRequest(Response.json({ items: [], total: 0 }))
   await waitFor(() => assert.ok(within(rail).getByText('0')))
@@ -847,7 +869,7 @@ it('offers retry after initial Activity failure and displays the recovered count
   const rail = screen.getByRole('complementary', { name: 'Activity information' })
   assert.ok(within(rail).getByText('—'))
   assert.ok(within(rail).getByText('Count unavailable'))
-  assert.ok(screen.getByText(/— searches · Count unavailable/))
+  assert.match(document.querySelector('.ops-pagination')?.textContent ?? '', /Count unavailable/)
   fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
   await waitFor(() => assert.ok(within(rail).getByText('7')))
   assert.ok(within(rail).getByText('recorded searches'))
@@ -887,8 +909,7 @@ it('hides stale Activity rows and disables pagination when a filtered request fa
   assert.equal(screen.queryByText('Old result'), null)
   assert.equal(screen.getByRole('button', { name: 'Previous' }).hasAttribute('disabled'), true)
   assert.equal(screen.getByRole('button', { name: 'Next' }).hasAttribute('disabled'), true)
-  assert.ok(screen.getByText('Count unavailable'))
-  assert.ok(screen.getByText(/— searches · Count unavailable/))
+  assert.match(document.querySelector('.ops-pagination')?.textContent ?? '', /Count unavailable/)
   fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
   assert.ok(await screen.findByText('Filtered result'))
   assert.equal(queries.at(-1)?.get('q'), 'new filter')
@@ -945,11 +966,11 @@ it('keeps search available in dry-run and distinguishes a saved refresh from a l
   render(<App />)
   await screen.findByText(/Items to watch/)
   assert.ok(screen.getByRole('complementary', { name: 'Automation guidance' }))
-  assert.ok(screen.getByText('Poll is explicit'))
+  assert.ok(screen.getByText('Arr checks are explicit'))
   assert.equal(screen.queryByRole('button', { name: 'Search this item' }), null)
-  fireEvent.click(screen.getByRole('button', { name: 'Refresh saved view' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Reload saved data' }))
   assert.equal(calls.some(c => c.url.endsWith('/poll')), false)
-  fireEvent.click(screen.getByRole('button', { name: 'Refresh Arr observations' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Check Arr now' }))
   await waitFor(() => assert.equal(calls.filter(c => c.url.endsWith('/poll')).length, 1))
 })
 
@@ -1019,7 +1040,7 @@ it('groups observations by title and saves or resets Sonarr airing policy withou
   fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
   assert.equal(calls.filter(c => c.method === 'PUT').length, 0)
   undatedReady = true
-  fireEvent.click(screen.getByRole('button', { name: 'Refresh saved view' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Reload saved data' }))
   await waitFor(() => assert.equal(document.querySelector('.automation-group .watch-title')?.textContent, 'Undated'))
   assert.equal(undatedDisclosure.getAttribute('aria-expanded'), 'false', 'a manual choice survives a refresh that reorders the groups')
   const showButton = screen.getByRole('button', { name: 'Options for Shared title' })
@@ -1072,17 +1093,17 @@ it('distinguishes a known empty actionable list from unavailable Arr observation
     return Response.json({ items: [] })
   }
   render(<App />)
-  assert.ok(await screen.findByRole('heading', { name: 'No items to watch right now' }))
+  assert.ok(await screen.findByRole('heading', { name: 'No missing items in the saved observations' }))
   cleanup()
   partialInventory = true
   render(<App />)
-  assert.ok(await screen.findByRole('heading', { name: 'No items to show' }))
+  assert.ok(await screen.findByRole('heading', { name: 'No saved observations to show' }))
   assert.ok(screen.getByText(/could not be fully checked/i))
   cleanup()
   partialInventory = false
   known = false
   render(<App />)
-  assert.ok(await screen.findByRole('heading', { name: 'No items to show' }))
+  assert.ok(await screen.findByRole('heading', { name: 'No saved observations to show' }))
   assert.ok(screen.getByText(/list may be incomplete/i))
 })
 
@@ -1207,14 +1228,14 @@ it('uses committed safety settings across navigation while preserving drafts and
   assert.ok(await screen.findByText(/unsaved settings/i))
   fireEvent.click(await screen.findByRole('button', { name: 'View search details' }))
   await screen.findByRole('heading', { name: 'Selected release set' })
-  assert.ok(screen.getAllByText(/Dry-run saved preference: off/)[0])
+  assert.ok(screen.getAllByText(/Dry run: off/)[0])
   fireEvent.click(screen.getByRole('link', { name: 'Settings' }))
   assert.equal((await screen.findByRole('switch', { name: 'Dry-run mode' })).getAttribute('aria-checked'), 'true')
   fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
   await screen.findByRole('alert')
   assert.ok(screen.getByText(/unsaved settings/i))
   fireEvent.click(screen.getByRole('link', { name: 'Search' }))
-  assert.ok(await screen.findByText('Saved dry-run preference: off'))
+  assert.ok(await screen.findByText('Dry run: off'))
 })
 
 it('blocks operational search when committed settings cannot be loaded and allows retry', async () => {
@@ -1250,12 +1271,12 @@ it('uses committed dry-run after a draft turns it off, and save success commits 
   fireEvent.click(screen.getByRole('link', { name: 'Activity' }))
   fireEvent.click(await screen.findByRole('button', { name: 'View search details' }))
   await screen.findByRole('heading', { name: 'Selected release set' })
-  assert.ok(screen.getByText('Saved dry-run preference: on'))
+  assert.ok(screen.getByText('Dry run: on'))
   fireEvent.click(screen.getByRole('link', { name: 'Settings' }))
   fireEvent.click(await screen.findByRole('button', { name: 'Save changes' }))
   await screen.findByText('Settings saved.')
   fireEvent.click(screen.getByRole('link', { name: 'Search' }))
-  assert.ok(await screen.findByText('Saved dry-run preference: off'))
+  assert.ok(await screen.findByText('Dry run: off'))
 })
 
 it('keeps a cleared numeric field blank instead of silently turning it into zero', async () => {

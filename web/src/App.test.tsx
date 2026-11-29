@@ -981,7 +981,7 @@ it('groups observations by title and saves or resets Sonarr airing policy withou
   let failSave!: (response: Response) => void
   const pendingFailure = new Promise<Response>(resolve => { failSave = resolve })
   const snapshot = () => ({
-    enabled: true, dryRun: true, running: false,
+    enabled: true, dryRun: true, running: false, airingDelayMinutes: 60,
     providers: [{ provider: 'sonarr', known: false, unidentifiedQueueRows: 0 }, { provider: 'radarr', known: true, unidentifiedQueueRows: 0 }],
     items: [
       { targetId: 'future', titleId: 'show', title: 'Shared title', kind: 'tv', seasonNumber: 1, episodeNumber: 2, status: 'upcoming', eligible: false, metadataAirDate: '2026-12-20', eligibleAt: '2026-12-21T00:00:00.000Z' },
@@ -1004,6 +1004,7 @@ it('groups observations by title and saves or resets Sonarr airing policy withou
   }
   render(<AutomationPage settings={defaults}/>)
   await screen.findByText('Items to watch')
+  assert.ok(screen.getByText(/Airing delay: 60 min/))
   const groups = [...document.querySelectorAll('.automation-group')]
   assert.equal(screen.queryAllByRole('spinbutton').length, 0)
   assert.equal(screen.getByRole('button', { name: 'Options for Undated' }).textContent, '', 'options should be icon-only')
@@ -1048,6 +1049,7 @@ it('groups observations by title and saves or resets Sonarr airing policy withou
   dialog = screen.getByRole('dialog', { name: 'Configure show' })
   assert.ok(within(dialog).getByText(/Sonarr air date: 2026-12-20/))
   assert.ok(within(dialog).getByText(/Saved Scout eligibility:/))
+  assert.ok(within(dialog).getByText(/global 60-minute airing delay/))
   const input = within(dialog).getByRole('spinbutton', { name: 'Hours early' }) as HTMLInputElement
   fireEvent.change(input, { target: { value: '' } })
   fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }))
@@ -1132,6 +1134,7 @@ it('keeps Settings sections scannable and distinguishes required from optional s
   assert.equal(screen.getAllByText('Optional').length, 2)
   assert.ok(screen.getByRole('button', { name: 'Reveal Prowlarr API key' }))
   assert.ok(screen.getByRole('spinbutton', { name: /Search-only retry \(minutes\)/ }))
+  assert.ok(screen.getByRole('spinbutton', { name: /Delay after air time \(minutes\)/ }))
 })
 
 it('places automation defaults and client choices in Automation and saves download permission only on explicit save', async () => {

@@ -4,7 +4,7 @@ import { SearchRuntime } from '../src/search/runtime';
 import { openSearchStore } from '../src/search/store';
 describe('search-first settings', () => {
   it('defaults to disabled monitoring and no downloads', () => {
-    expect(settingsSchema.parse(defaultSettings)).toMatchObject({ version: 5, safety: { dryRun: true }, monitoring: { enabled: false, allowDownloads: false, searchRetryMinutes: 30 }, search: { maxDecisions: 100, maxSearches: 100, deadlineMinutes: 30 } });
+    expect(settingsSchema.parse(defaultSettings)).toMatchObject({ version: 5, safety: { dryRun: true }, monitoring: { enabled: false, allowDownloads: false, airingDelayMinutes: 0, searchRetryMinutes: 30 }, search: { maxDecisions: 100, maxSearches: 100, deadlineMinutes: 30 } });
     expect(defaultSettings.ai.model).toBe('openai/gpt-6.1-sol');
   });
   it('defaults missing v5 concurrency without losing settings and validates the saved bound', () => {
@@ -12,6 +12,14 @@ describe('search-first settings', () => {
     expect(settingsSchema.parse(saved)).toMatchObject({ai:{model:'saved-model'},search:{...saved.search,concurrentSearches:3}});
     for (const concurrentSearches of [0, 11, 1.5]) expect(settingsSchema.safeParse({...saved,search:{...saved.search,concurrentSearches}}).success).toBe(false);
     expect(settingsSchema.parse({...saved,search:{...saved.search,concurrentSearches:10}}).search.concurrentSearches).toBe(10);
+  });
+  it('defaults a missing airing delay and validates its bounds', () => {
+    const monitoring = { ...defaultSettings.monitoring } as Record<string, unknown>;
+    delete monitoring.airingDelayMinutes;
+    expect(settingsSchema.parse({ ...defaultSettings, monitoring }).monitoring.airingDelayMinutes).toBe(0);
+    const withDelay = (airingDelayMinutes: unknown) => ({ ...defaultSettings, monitoring: { ...defaultSettings.monitoring, airingDelayMinutes } });
+    expect(settingsSchema.parse(withDelay(1440)).monitoring.airingDelayMinutes).toBe(1440);
+    for (const airingDelayMinutes of [-1, 1441, 1.5]) expect(settingsSchema.safeParse(withDelay(airingDelayMinutes)).success).toBe(false);
   });
   it('only accepts explicit numeric client IDs or no selection', () => {
     const settings = structuredClone(defaultSettings);

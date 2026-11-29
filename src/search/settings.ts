@@ -14,7 +14,7 @@ export const settingsSchema = z.object({
   }).strict(),
   ai: z.object({ apiKey: text, model: text.min(1), baseUrl: serviceUrl, preferences: text.trim().max(4000) }).strict(),
   monitoring: z.object({
-    enabled: z.boolean(), allowDownloads: z.boolean(), intervalMinutes: z.number().int().min(1).max(35_791), searchRetryMinutes: z.number().int().min(1).max(525_600),
+    enabled: z.boolean(), allowDownloads: z.boolean(), intervalMinutes: z.number().int().min(1).max(35_791), airingDelayMinutes: z.number().int().min(0).max(1440).default(0), searchRetryMinutes: z.number().int().min(1).max(525_600),
     failureBackoffMinMinutes: z.number().int().min(1).max(35_791), failureBackoffMaxMinutes: z.number().int().min(1).max(35_791), queueGraceMinutes: z.number().int().min(1).max(1440),
   }).strict().refine((value) => value.failureBackoffMaxMinutes >= value.failureBackoffMinMinutes, { path: ['failureBackoffMaxMinutes'], message: 'must be at least failureBackoffMinMinutes' }),
   search: z.object({ maxDecisions: z.number().int().min(1).max(100), maxSearches: z.number().int().min(1).max(100), deadlineMinutes: z.number().int().min(1).max(30), concurrentSearches: z.number().int().min(1).max(10).default(3) }).strict(),
@@ -26,7 +26,7 @@ export const defaultSettings: Settings = {
   version: 5,
   integrations: { prowlarr: { url: '', apiKey: '', tvClientId: null, movieClientId: null }, sonarr: { url: '', apiKey: '' }, radarr: { url: '', apiKey: '' } },
   ai: { apiKey: '', model: 'openai/gpt-6.1-sol', baseUrl: 'https://openrouter.ai/api/v1', preferences: '' },
-  monitoring: { enabled: false, allowDownloads: false, intervalMinutes: 5, searchRetryMinutes: 30, failureBackoffMinMinutes: 5, failureBackoffMaxMinutes: 60, queueGraceMinutes: 30 },
+  monitoring: { enabled: false, allowDownloads: false, intervalMinutes: 5, airingDelayMinutes: 0, searchRetryMinutes: 30, failureBackoffMinMinutes: 5, failureBackoffMaxMinutes: 60, queueGraceMinutes: 30 },
   search: { maxDecisions: 100, maxSearches: 100, deadlineMinutes: 30, concurrentSearches: 3 }, safety: { dryRun: true },
 };
 

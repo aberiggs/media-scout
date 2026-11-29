@@ -61,8 +61,8 @@ interface AutomationAuthorization {
 const mediaKey = (target: ArrTarget) => `${target.provider}:${target.sourceFingerprint}:${target.serviceId}:${target.externalId}`;
 const titleId = (key: string) => createHash('sha256').update(`automation-title:${key}`).digest('hex').slice(0, 24);
 const targetTitle = (target: ArrTarget) => typeof target.context.title === 'string' ? target.context.title : 'Unknown item';
-function timingFor(target: ArrTarget, hoursEarly: number, now: number) {
-  const eligibleAt = target.provider === 'sonarr' ? offsetEligibilityTime(target.airAt, hoursEarly) : undefined;
+function timingFor(target: ArrTarget, hoursEarly: number, delayMinutes: number, now: number) {
+  const eligibleAt = target.provider === 'sonarr' ? offsetEligibilityTime(target.airAt, hoursEarly, delayMinutes) : undefined;
   const available = target.provider === 'sonarr' ? eligibleAt !== undefined && eligibleAt <= now : target.available;
   return { available, eligibleAt, eligible: available && target.monitored && !target.hasFile && !target.queued };
 }
@@ -880,6 +880,9 @@ export class SearchRuntime {
             try {
               const scope = await this.checkAutomationScope(automation,bound.candidates.slice(0,i).map(c=>c.release));
               if (!scope) return stoppedReceipt(i,'Automation pass, source, or Arr target scope changed; remaining releases were not attempted.');
+              if (!scope.scopeValid) return stoppedReceipt(i,scope.timingValid
+                ? 'Automation pass, source, or Arr target scope changed; remaining releases were not attempted.'
+                : 'Scout airing eligibility changed before submission.');
               provider = 'prowlarr';
               sendClient=await this.validateExecutionSnapshot(input.searchId,input.planId,input.version,bound.snapshot,bound.candidates,authorizedSource);
               if (!this.automationAuthorized(automation)) return stoppedReceipt(i,'Automation pass, source, or routing settings changed; remaining releases were not attempted.');
@@ -1015,8 +1018,9 @@ export class SearchRuntime {
     const sources = { sonarr: observationSource('sonarr', settings), radarr: observationSource('radarr', settings) };
     const sonarrSource = sources.sonarr;
     const offsets = new Map(sonarrSource ? this.store.airingOffsets(sonarrSource).map(offset => [offset.titleId, offset.hoursEarly]) : []);
+    const delayMinutes = settings.monitoring.airingDelayMinutes;
     const eligible = snapshot.targets.filter(target => snapshot[target.provider].known && target.sourceFingerprint === sources[target.provider]
-      && timingFor(target, target.provider === 'sonarr' && offsets.size ? offsets.get(titleId(mediaKey(target))) ?? 0 : 0, now).eligible
+      && timingFor(target, target.provider === 'sonarr' && offsets.size ? offsets.get(titleId(mediaKey(target))) ?? 0 : 0, delayMinutes, now).eligible
       && !(target.provider === 'sonarr' && snapshot.sonarr.diagnostics.unknownSeriesIds?.includes(target.serviceId))
       && !observedGrace.has(mediaKey(target)) && !this.store.getMediaGrace(mediaKey(target),now)
       && (this.store.getAutomationAttempt(target.key)?.deadline ?? 0) <= now);
@@ -1117,6 +1121,7 @@ export class SearchRuntime {
     const sonarrSource = observationSource('sonarr', settings);
     const airingOffsets = sonarrSource ? this.store.airingOffsets(sonarrSource) : [];
     const offsets = new Map(airingOffsets.map(offset => [offset.titleId, offset.hoursEarly]));
+    const airingDelayMinutes = settings.monitoring.airingDelayMinutes;
     const commonDeadline = Math.max(this.store.getProviderDeadline('prowlarr') ?? 0, this.store.getProviderDeadline('model') ?? 0);
     const providers = (['sonarr', 'radarr'] as const).map(provider => {
       const cached = this.store.getObservation(provider);
@@ -1131,7 +1136,7 @@ export class SearchRuntime {
         for (const target of payload?.targets ?? []) {
           if (target.hasFile || !target.monitored) continue;
           const media = mediaKey(target), id = titleId(media);
-          const timing = timingFor(target, offsets.get(id) ?? 0, now);
+          const timing = timingFor(target, offsets.get(id) ?? 0, airingDelayMinutes, now);
           const attempt = this.store.getAutomationAttempt(target.key);
           const grace = this.store.getMediaGrace(media, now) ?? 0;
           const deadline = Math.max(attempt?.deadline ?? 0, providerDeadline);
@@ -1152,7 +1157,7 @@ export class SearchRuntime {
         ...(payload?.diagnostics?.unknownSeriesIds ? { unknownSeriesIds: payload.diagnostics.unknownSeriesIds.map(String) } : {}) };
     });
     const executionBlocked=!settings.monitoring.enabled||!settings.monitoring.allowDownloads||settings.safety.dryRun;
-    return { enabled: settings.monitoring.enabled, allowDownloads:settings.monitoring.allowDownloads, dryRun: settings.safety.dryRun, running: !!this.pollJob || this.store.hasLiveLease('automation-pass', now), executionBlocked, ...(executionBlocked?{executionBlockedReason:!settings.monitoring.enabled?'automation-disabled':!settings.monitoring.allowDownloads?'downloads-not-activated':'dry-run'}:{}), providers, items, airingOffsets };
+    return { enabled: settings.monitoring.enabled, allowDownloads:settings.monitoring.allowDownloads, dryRun: settings.safety.dryRun, airingDelayMinutes, running: !!this.pollJob || this.store.hasLiveLease('automation-pass', now), executionBlocked, ...(executionBlocked?{executionBlockedReason:!settings.monitoring.enabled?'automation-disabled':!settings.monitoring.allowDownloads?'downloads-not-activated':'dry-run'}:{}), providers, items, airingOffsets };
   }
 
   async drain(): Promise<void> {
@@ -1216,11 +1221,18 @@ export class SearchRuntime {
     if (!targets.length || targets.length !== auth.targetKeys.length) return null;
     const id = titleId(auth.mediaKey), source = targets[0]!.sourceFingerprint;
     const verifyTiming = (at: number) => {
+      const delayMinutes = this.getSettings().monitoring.airingDelayMinutes;
       const hoursEarly = auth.provider === 'sonarr' ? this.store.airingHours(source, id) : 0;
-      return targets.every(target => timingFor(target, hoursEarly, at).eligible);
+      return targets.every(target => timingFor(target, hoursEarly, delayMinutes, at).eligible);
     };
-    return verifyTiming(observation.observedAt)
-      ? { verifyTiming, queueStillClear: () => observer.queueStillClear(auth.provider,auth.serviceId,targets,ignoreQueue) } : null;
+    const timingValidAt = (at: number) => {
+      if (auth.provider !== 'sonarr') return true;
+      const delayMinutes = this.getSettings().monitoring.airingDelayMinutes;
+      const hoursEarly = this.store.airingHours(source, id);
+      return targets.every(target => timingFor(target, hoursEarly, delayMinutes, at).available);
+    };
+    const scopeValid = verifyTiming(observation.observedAt);
+    return { verifyTiming, timingValid: timingValidAt(observation.observedAt), scopeValid, queueStillClear: () => observer.queueStillClear(auth.provider,auth.serviceId,targets,ignoreQueue) };
   }
 
   private async executeAutomationPlan(searchId:string,auth:AutomationAuthorization):Promise<ExecutionReceipt|null> {

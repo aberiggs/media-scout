@@ -83,6 +83,67 @@ describe('search-first HTTP contract', () => {
     expect((await status()).airingOffsets).toEqual([]);
   });
 
+  it('delays every Sonarr episode and composes with a per-show early offset', async () => {
+    let now = Date.parse('2026-11-24T12:00:00Z');
+    const { app, runtime } = await fixture({
+      sonarr: {
+        getSeries: async () => [{ id: 4, tvdbId: 40, title: 'Show 4', titleSlug: 'show-4', seriesType: 'standard' as const, monitored: true, seasons: [], alternateTitles: [] }],
+        getEpisodes: async id => [{ id: 40, seriesId: id, seasonNumber: 1, episodeNumber: 1, absoluteEpisodeNumber: null,
+          title: 'Episode', airDate: '2026-11-24', airDateUtc: '2026-11-24T12:00:00Z', monitored: true, hasFile: false }],
+        getQueue: async () => [],
+      },
+    }, () => now);
+    const settings = runtime.getSettings();
+    runtime.saveSettings({ ...settings, monitoring: { ...settings.monitoring, airingDelayMinutes: 60 } });
+    await runtime.poll();
+    expect(runtime.automationStatus()).toMatchObject({ airingDelayMinutes: 60, items: [{ status: 'upcoming', eligible: false, eligibleAt: '2026-11-24T13:00:00.000Z' }] });
+    now = Date.parse('2026-11-24T12:59:59Z');
+    expect(runtime.automationStatus().items[0]).toMatchObject({ status: 'upcoming', eligible: false });
+    now = Date.parse('2026-11-24T13:00:00Z');
+    expect(runtime.automationStatus().items[0]).toMatchObject({ status: 'missing', eligible: true });
+    const titleId = runtime.automationStatus().items[0]!.titleId;
+    expect((await app.inject({ method: 'PUT', url: `/api/v2/automation/airing-offsets/${titleId}`, payload: { hoursEarly: 72 } })).statusCode).toBe(200);
+    expect(runtime.automationStatus().items[0]).toMatchObject({ status: 'missing', eligible: true, eligibleAt: '2026-11-21T13:00:00.000Z' });
+    expect(runtime.automationStatus().airingOffsets).toEqual([{ titleId, title: 'Show 4', hoursEarly: 72 }]);
+  });
+
+  it('does not start a scheduled pass before the global delay elapses', async () => {
+    let now = Date.parse('2026-11-24T12:00:00Z'), calls = 0;
+    const responses = createServer(async (request, response) => {
+      for await (const _chunk of request) { /* consume */ }
+      calls++;
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ id: `delay-pass-${calls}`, object: 'response', created_at: 1, completed_at: 1, status: 'completed', error: null, incomplete_details: null, instructions: null, model: 'fixture/model',
+        output: [{ id: 'delay-final', type: 'function_call', call_id: 'delay-final', name: 'finalize_release_set', arguments: JSON.stringify({ status: 'no-match', selections: [], covered: [], gaps: ['No suitable release observed'], deferred: [], broadCoverage: 'none', scopeGaps: [] }), status: 'completed' }],
+        parallel_tool_calls: false, tool_choice: 'auto', tools: [], usage: null, metadata: null, frequency_penalty: null, presence_penalty: null, temperature: null, top_p: null }));
+    });
+    await new Promise<void>(resolve => responses.listen(0, '127.0.0.1', resolve));
+    const address = responses.address();
+    if (!address || typeof address === 'string') throw new Error('Missing delay pass fixture');
+    const { app, runtime } = await fixture({
+      sonarr: {
+        getSeries: async () => [{ id: 4, tvdbId: 40, title: 'Show 4', titleSlug: 'show-4', seriesType: 'standard' as const, monitored: true, seasons: [], alternateTitles: [] }],
+        getEpisodes: async id => [{ id: 40, seriesId: id, seasonNumber: 1, episodeNumber: 1, absoluteEpisodeNumber: null,
+          title: 'Episode', airDate: '2026-11-24', airDateUtc: '2026-11-24T12:00:00Z', monitored: true, hasFile: false }],
+        getQueue: async () => [],
+      },
+    }, () => now);
+    try {
+      const settings = runtime.getSettings();
+      runtime.saveSettings({ ...settings, ai: { ...settings.ai, baseUrl: `http://127.0.0.1:${address.port}`, model: 'fixture/model' }, monitoring: { ...settings.monitoring, enabled: true, airingDelayMinutes: 60 } });
+      await app.listen({ host: '127.0.0.1', port: 0 });
+      now = Date.parse('2026-11-24T12:59:59Z');
+      await expect(runtime.runAutomation()).resolves.toMatchObject({ ran: false, reason: 'no-actionable-target' });
+      expect(calls).toBe(0);
+      expect(runtime.activity().items).toHaveLength(0);
+      now = Date.parse('2026-11-24T13:00:00Z');
+      await expect(runtime.runAutomation()).resolves.toMatchObject({ ran: true, reason: 'no-match' });
+      expect(calls).toBe(1);
+    } finally {
+      await new Promise<void>((resolve, reject) => responses.close(error => error ? reject(error) : resolve()));
+    }
+  });
+
   it('accepts an idempotent acquisition without upstream calls before durable queueing', async () => {
     const { app, runtime, reads } = await fixture();
     runtime.store.setProviderDeadline('model',Date.now()+60_000);
@@ -614,12 +675,12 @@ describe('search-first HTTP contract', () => {
       await new Promise<void>((resolve,reject)=>responses.close(error=>error?reject(error):resolve()));
     }
   });
-  it.each(['title-offset','title-offset-reset','early-first-transient','early-second-transient','early-cooldown','early-retry-cooldown','early-429','journal-stale-once','post-journal-stale-once','post-journal-stale-tail-once','route','route-during-arr','new-queue','late-queue','stale-observation','stale-once','stale-queue','stale-settings','retry-settings','arr-transient','episode-transient','queue-transient','arr-exhausted','routing-transient','routing-exhausted','routing-429','arr-429','same-plan-tail','tail-transient-exhausted','external-tail','identity-mismatch-same-title','grab-429','dry-run','journal-stale','post-journal-stale','post-journal-stale-tail'] as const)('fences automatic sending at the %s boundary', async mode => {
+  it.each(['title-offset','title-offset-reset','delay-changed','delay-changed-early','early-first-transient','early-second-transient','early-cooldown','early-retry-cooldown','early-429','journal-stale-once','post-journal-stale-once','post-journal-stale-tail-once','route','route-during-arr','new-queue','late-queue','stale-observation','stale-once','stale-queue','stale-settings','retry-settings','arr-transient','episode-transient','queue-transient','arr-exhausted','routing-transient','routing-exhausted','routing-429','arr-429','same-plan-tail','tail-transient-exhausted','external-tail','identity-mismatch-same-title','grab-429','dry-run','journal-stale','post-journal-stale','post-journal-stale-tail'] as const)('fences automatic sending at the %s boundary', async mode => {
     let calls=0,lists=0,scopeReads=0,queueReads=0,runtimeRef:SearchRuntime|undefined,grabs=0,queued=false,categoryChanged=false;
     const grabbedGuids:string[]=[];
     let now = Date.now();
     const offsetMode = mode === 'title-offset' || mode === 'title-offset-reset';
-    const airDateUtc = offsetMode ? new Date(now + 72 * 3_600_000 + 1).toISOString() : null;
+    const airDateUtc = offsetMode ? new Date(now + 72 * 3_600_000 + 1).toISOString() : mode === 'delay-changed' || mode === 'delay-changed-early' ? new Date(now - 30 * 60_000).toISOString() : null;
     let offsetUrl = '';
     const release=releaseSchema.parse({guid:'client-race-release',age:1,size:100,files:null,grabs:null,indexerId:1,indexer:'Index',subGroup:null,title:'Show 4 S01 1080p',tvdbId:40,tmdbId:null,publishDate:'',downloadUrl:null,indexerFlags:[],categories:[],magnetUrl:null,infoHash:'b'.repeat(40),seeders:1,leechers:0,protocol:'torrent',downloadClientId:null});
     const tail=mode==='same-plan-tail'||mode==='tail-transient-exhausted'||mode==='external-tail'||mode==='identity-mismatch-same-title'||mode==='post-journal-stale-tail'||mode==='post-journal-stale-tail-once';
@@ -650,6 +711,10 @@ describe('search-first HTTP contract', () => {
         if(lists===3&&mode==='late-queue')queued=true;
         if(lists===3&&mode==='title-offset-reset')
           expect((await app.inject({ method: 'PUT', url: offsetUrl, payload: { hoursEarly: 0 } })).statusCode).toBe(200);
+        if(lists===2&&mode==='delay-changed-early')
+          runtimeRef!.saveSettings({...runtimeRef!.getSettings(),monitoring:{...runtimeRef!.getSettings().monitoring,airingDelayMinutes:60}});
+        if(lists===3&&mode==='delay-changed')
+          runtimeRef!.saveSettings({...runtimeRef!.getSettings(),monitoring:{...runtimeRef!.getSettings().monitoring,airingDelayMinutes:60}});
         if(lists>=3&&(mode==='stale-observation'||(lists===3&&(mode==='stale-once'||mode==='stale-queue'||mode==='stale-settings'))))now+=16_000;
         if(lists===3&&mode==='stale-queue')queued=true;
         if(lists===3&&mode==='stale-settings')runtimeRef!.saveSettings({...runtimeRef!.getSettings(),safety:{dryRun:true}});
@@ -709,6 +774,8 @@ describe('search-first HTTP contract', () => {
         expect(search?.receipts?.[0]?.message).toMatch(/airing eligibility changed/i);
         expect(runtime.store.activeMediaGrace(now).size).toBe(0);
       }
+      if(mode==='delay-changed'||mode==='delay-changed-early')expect(search?.receipts?.[0]?.message).toMatch(/airing eligibility changed/i);
+      if(mode==='new-queue')expect(search?.receipts?.[0]?.message).toMatch(/scope changed/i);
       if(mode==='post-journal-stale-tail-once')expect(grabbedGuids).toEqual([release.guid,'tail-release']);
       if(mode==='tail-transient-exhausted')expect(search?.receipts?.[0]?.children.map(child=>child.outcome)).toEqual(['submitted','not-attempted']);
       if(mode==='journal-stale')expect(search?.receipts?.[0]).toMatchObject({outcome:'not-attempted',children:[{outcome:'not-attempted'}]});
@@ -720,7 +787,7 @@ describe('search-first HTTP contract', () => {
       if(mode==='routing-429'){expect(runtime.store.getProviderDeadline('prowlarr')).toBe(now+37_000);expect(runtime.store.getProviderDeadline('sonarr')).toBeNull();}
       if(mode==='arr-429'){expect(runtime.store.getProviderDeadline('sonarr')).toBe(now+37_000);expect(runtime.store.getProviderDeadline('prowlarr')).toBeNull();}
       if(['stale-once','stale-queue','retry-settings','arr-transient','episode-transient','queue-transient','arr-exhausted','routing-transient','routing-exhausted'].includes(mode))expect(scopeReads).toBe(2);
-      if(['new-queue','late-queue','route','route-during-arr','routing-429','arr-429','stale-settings'].includes(mode))expect(scopeReads).toBe(1);
+      if(['new-queue','late-queue','route','route-during-arr','routing-429','arr-429','stale-settings','delay-changed','delay-changed-early'].includes(mode))expect(scopeReads).toBe(1);
       if(['stale-observation','arr-exhausted','routing-exhausted'].includes(mode))expect(JSON.stringify(search?.receipts)).not.toContain('private');
       if(mode==='grab-429')expect(runtime.store.getProviderDeadline('prowlarr')).toBeGreaterThan(Date.now());
       expect(search?.automationPending).toBeUndefined();

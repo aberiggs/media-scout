@@ -17,6 +17,6 @@ export function episodeAiring(episode: Pick<Episode, 'airDate' | 'airDateUtc'>):
   return { metadataAirDate: date, airAt: parsed.getTime() };
 }
 
-export function offsetEligibilityTime(airAt: number | undefined, earlyHours: number): number | undefined {
-  return airAt === undefined ? undefined : airAt - earlyHours * 3_600_000;
+export function offsetEligibilityTime(airAt: number | undefined, earlyHours: number, delayMinutes = 0): number | undefined {
+  return airAt === undefined ? undefined : airAt - earlyHours * 3_600_000 + delayMinutes * 60_000;
 }

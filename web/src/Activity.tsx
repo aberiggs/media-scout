@@ -5,7 +5,7 @@ import { sourceLabel, statusLabel } from './labels'
 
 type ActivityItem = { searchId: string; prompt: string; title?: string; status: string; createdAt: string; source: 'manual' | 'automation' | 'arr' | 'acquisition'; kind?: 'tv' | 'movie'; counts?: { candidates: number }; submission?: { outcome: string } }
 type AutomationItem = { targetId: string; titleId: string; title: string; kind: 'tv' | 'movie'; seasonNumber?: number; episodeNumber?: number; status: string; eligible: boolean; observedAt?: string; metadataAirDate?: string; eligibleAt?: string; nextAttemptAt?: string; lastAttemptAt?: string }
-type Automation = { enabled: boolean; allowDownloads?: boolean; dryRun: boolean; running: boolean; executionBlocked?: boolean; executionBlockedReason?: 'automation-disabled' | 'downloads-not-activated' | 'dry-run' | string; providers: Array<{ provider: string; known: boolean; observedAt?: string; error?: string; unidentifiedQueueRows: number; unknownSeriesIds?: string[] }>; items: AutomationItem[]; airingOffsets: Array<{ titleId: string; title: string; hoursEarly: number }> }
+type Automation = { enabled: boolean; allowDownloads?: boolean; dryRun: boolean; running: boolean; executionBlocked?: boolean; executionBlockedReason?: 'automation-disabled' | 'downloads-not-activated' | 'dry-run' | string; airingDelayMinutes?: number; providers: Array<{ provider: string; known: boolean; observedAt?: string; error?: string; unidentifiedQueueRows: number; unknownSeriesIds?: string[] }>; items: AutomationItem[]; airingOffsets: Array<{ titleId: string; title: string; hoursEarly: number }> }
 const date = (value?: string) => value && Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString() : 'Not observed yet'
 const watchTimeOptions = { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' } as const
 const watchTime = new Intl.DateTimeFormat(undefined, watchTimeOptions)
@@ -143,7 +143,7 @@ export function AutomationPage({ settings, onOpenSearch }: { settings: Settings;
   return <>
     <Heading title="Automation" intro="Monitor Arr libraries, review observations, and follow automated searches."/>
     <div className="automation-layout"><div className="ops-page">
-      <div className="ops-page-toolbar"><p className="ops-scope-note"><ShieldCheck size={16}/><span>Monitoring: {data?.enabled ? 'on' : 'off'} · Automatic downloads: {data?.allowDownloads ? 'allowed' : 'not allowed'} · Dry-run: {data?.dryRun ?? settings.safety.dryRun ? 'on' : 'off'}{data?.running ? ' · Cycle running' : ''}{data?.executionBlocked ? ` · Execution paused: ${blockReason(data.executionBlockedReason)}` : ''}</span></p><div>
+      <div className="ops-page-toolbar"><p className="ops-scope-note"><ShieldCheck size={16}/><span>Monitoring: {data?.enabled ? 'on' : 'off'} · Automatic downloads: {data?.allowDownloads ? 'allowed' : 'not allowed'} · Dry-run: {data?.dryRun ?? settings.safety.dryRun ? 'on' : 'off'}{data?.airingDelayMinutes ? ` · Airing delay: ${data.airingDelayMinutes} min` : ''}{data?.running ? ' · Cycle running' : ''}{data?.executionBlocked ? ` · Execution paused: ${blockReason(data.executionBlockedReason)}` : ''}</span></p><div>
       <button className="button button-secondary" disabled={saving || busy} onClick={() => void refresh()}><RefreshCw size={15}/> Reload saved data</button>{' '}<button className="button button-primary" disabled={busy || saving} onClick={() => void poll()}>{busy ? <RefreshCw className="spin" size={15}/> : <ActivityIcon size={15}/>} {busy ? 'Reading…' : 'Check Arr now'}</button><p className="field-hint">Saved data is local. Check Arr now reads Sonarr and Radarr; neither starts searches or submits downloads.</p>
     </div></div>
     {error && <p role="alert" className="notice notice-error">{error}</p>}{notice && <p role="status" className="notice">{notice}</p>}
@@ -163,7 +163,7 @@ export function AutomationPage({ settings, onOpenSearch }: { settings: Settings;
     </div><aside className="right-rail automation-rail" aria-label="Automation guidance">
       <div className="rail-card activity-key"><div className="rail-icon"><Clock3 size={17}/></div><strong>Arr checks are explicit</strong><p>Reload saved data rereads local observations. Check Arr now contacts Sonarr and Radarr without starting searches or downloads.</p></div>
     </aside></div>
-    {selected && <ConfigureShow key={selected.id} show={selected} saving={saving} onClose={() => setSelected(null)} onSave={async hours => { await saveOffset(selected.id, hours); setNotice(hours === 0 ? `Sonarr timing restored for ${selected.title}.` : `Options saved for ${selected.title}.`); setSelected(null) }}/>}
+    {selected && <ConfigureShow key={selected.id} show={selected} airingDelay={data?.airingDelayMinutes ?? 0} saving={saving} onClose={() => setSelected(null)} onSave={async hours => { await saveOffset(selected.id, hours); setNotice(hours === 0 ? `Sonarr timing restored for ${selected.title}.` : `Options saved for ${selected.title}.`); setSelected(null) }}/>}
   </>
 }
 
@@ -201,7 +201,7 @@ function WatchGroup({ id, group, optionsDisabled, onOptions }: {
   </article>
 }
 
-function ConfigureShow({ show, saving, onClose, onSave }: { show: { title: string; saved: number; items: AutomationItem[] }; saving: boolean; onClose(): void; onSave(hours: number): Promise<void> }) {
+function ConfigureShow({ show, airingDelay, saving, onClose, onSave }: { show: { title: string; saved: number; items: AutomationItem[] }; airingDelay: number; saving: boolean; onClose(): void; onSave(hours: number): Promise<void> }) {
   const [draft, setDraft] = useState(String(show.saved)), [error, setError] = useState('')
   const dialog = useRef<HTMLDivElement>(null), input = useRef<HTMLInputElement>(null), submitting = useRef(false)
   useLayoutEffect(() => { (saving ? dialog.current : input.current)?.focus() }, [saving])
@@ -233,7 +233,7 @@ function ConfigureShow({ show, saving, onClose, onSave }: { show: { title: strin
     }
   }}>
     <div className="ops-dialog-head"><div><h2 id="show-dialog-title">Configure show</h2><p id="show-dialog-subject" className="show-dialog-title">{show.title}</p></div></div>
-    <div className="ops-dialog-body"><div><h3>Airing offset</h3><p id="show-dialog-description" className="field-hint">Treat episodes as aired earlier than Sonarr reports. Enter 0 to use Sonarr timing. This changes Scout eligibility only; it does not refresh Arr or start a search.</p></div>
+    <div className="ops-dialog-body"><div><h3>Airing offset</h3><p id="show-dialog-description" className="field-hint">Treat episodes as aired earlier than Sonarr reports. Enter 0 to use Sonarr timing{airingDelay > 0 ? ` plus the global ${airingDelay}-minute airing delay` : ''}. This changes Scout eligibility only; it does not refresh Arr or start a search.</p></div>
       <label className="field">Hours early<input ref={input} type="number" min="0" max="168" step="1" value={draft} disabled={saving} onChange={event => setDraft(event.target.value)}/></label>
       {example && <div className="show-timing"><strong>Season {example.seasonNumber ?? '?'} · Episode {example.episodeNumber ?? '?'}</strong><p>Sonarr air date: {/^\d{4}-\d{2}-\d{2}$/.test(example.metadataAirDate!) ? example.metadataAirDate : date(example.metadataAirDate)}</p><p>Saved Scout eligibility: {date(example.eligibleAt)}</p></div>}
       {error && <p role="alert" className="notice notice-error">{error}</p>}

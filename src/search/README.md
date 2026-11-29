@@ -150,7 +150,16 @@ and series, persists across restarts, and remains visible and resettable while
 the show is caught up. It subtracts hours from the ordinary eligibility time
 (exact UTC airtime, or following UTC midnight for date-only metadata) and is
 checked again at submission. It neither invents an air date nor changes the
-metadata used to identify the episode. Radarr eligibility and retries are unchanged.
+metadata used to identify the episode.
+
+The global **Delay after air time** setting (`monitoring.airingDelayMinutes`,
+0–1440 minutes, default 0) moves every Sonarr episode's eligibility later by
+that many minutes. It composes with a show override: eligibility is the ordinary
+air time plus the global delay minus the show's hours early. Like the per-show
+offset, it is checked again at submission, so changing it between selection and
+send blocks that release. The poll interval is the granularity, so the delay is
+a floor rather than an exact start time. Radarr eligibility and retries are
+unchanged.
 
 The scheduler may execute only its own selected set, with monitoring enabled,
 automatic downloads allowed, and dry-run off. Before each release it revalidates

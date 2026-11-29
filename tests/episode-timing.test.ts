@@ -27,4 +27,14 @@ describe('episode eligibility timing', () => {
     expect(offsetEligibilityTime(dateOnly.airAt, 72)).toBe(Date.parse('2026-10-13T00:00:00Z'));
     expect(offsetEligibilityTime(episodeAiring({ airDate: null, airDateUtc: null })?.airAt, 72)).toBeUndefined();
   });
+
+  it('applies a global delay after air time and composes with an early override', () => {
+    const precise = episodeAiring({ airDate: '2026-10-15', airDateUtc: '2026-10-15T23:00:00Z' })!;
+    const dateOnly = episodeAiring({ airDate: '2026-10-15', airDateUtc: null })!;
+    expect(offsetEligibilityTime(precise.airAt, 0, 60)).toBe(Date.parse('2026-10-16T00:00:00Z'));
+    expect(offsetEligibilityTime(dateOnly.airAt, 0, 60)).toBe(Date.parse('2026-10-16T01:00:00Z'));
+    expect(offsetEligibilityTime(precise.airAt, 72, 60)).toBe(Date.parse('2026-10-13T00:00:00Z'));
+    expect(offsetEligibilityTime(precise.airAt, 0, 0)).toBe(offsetEligibilityTime(precise.airAt, 0));
+    expect(offsetEligibilityTime(undefined, 72, 60)).toBeUndefined();
+  });
 });

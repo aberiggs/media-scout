@@ -588,7 +588,7 @@ h1 { color: #f0f2ef; font-family: var(--display); font-size: clamp(1.875rem, 3vw
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
 
-.research-settings { margin-bottom: 15px; }
+.research-settings { margin-top: 15px; }
 .research-section { overflow: visible; }
 .research-section :is(button, input, select, h3) { scroll-margin-block-start: 76px; }
 .research-trust, .research-empty { margin-bottom: 15px; color: #c4b58f; font-size: var(--type-small); line-height: 1.55; }

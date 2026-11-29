@@ -288,6 +288,41 @@ export class SearchStore {
   }
   createSearch(r: SearchRecord): void { this.db.prepare('INSERT INTO searches(id,prompt,status,created_at,finished_at,result_json) VALUES(?,?,?,?,?,?)').run(r.searchId,r.prompt,r.status,r.createdAt,r.finishedAt ?? null,r.result === undefined ? null : json(r.result)); }
   getSearch(id: string): SearchRecord | null { const r = this.db.prepare('SELECT * FROM searches WHERE id=?').get(id) as {id:string;prompt:string;status:SearchStatus;created_at:number;finished_at:number|null;result_json:string|null}|undefined; return r ? {searchId:r.id,prompt:r.prompt,status:r.status,createdAt:r.created_at,...(r.finished_at === null ? {} : {finishedAt:r.finished_at}),...(r.result_json === null ? {} : {result:parse(r.result_json)})} : null; }
+  setSearchTitle(searchId: string, title: string): boolean {
+    return this.db.transaction(() => {
+      const row = this.db.prepare('SELECT prompt FROM searches WHERE id=?').get(searchId) as { prompt: string } | undefined;
+      if (!row) return false;
+      let stored: unknown;
+      try { stored = JSON.parse(row.prompt); } catch { return false; }
+      if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return false;
+      const existing = (stored as { title?: unknown }).title;
+      if (typeof existing === 'string' && existing.trim()) return false;
+      this.db.prepare('UPDATE searches SET prompt=? WHERE id=?').run(json({ ...(stored as Record<string, unknown>), title }), searchId);
+      return true;
+    }).immediate();
+  }
+  countSearchesMissingTitle(): number {
+    const row = this.db.prepare(`SELECT COUNT(*) AS count FROM searches WHERE json_valid(prompt)
+      AND json_extract(prompt,'$.version')=3 AND json_type(prompt,'$.prompt')='text'
+      AND (json_type(prompt,'$.title') IS NULL OR trim(CAST(json_extract(prompt,'$.title') AS TEXT))='')`).get() as { count: number };
+    return row.count;
+  }
+  searchesMissingTitle(limit: number, before?: { createdAt: number; id: string }): Array<{ searchId: string; prompt: string; createdAt: number }> {
+    const capped = Math.max(0, Math.min(limit, 100));
+    const base = `SELECT id,prompt,created_at FROM searches WHERE json_valid(prompt)
+      AND json_extract(prompt,'$.version')=3 AND json_type(prompt,'$.prompt')='text'
+      AND (json_type(prompt,'$.title') IS NULL OR trim(CAST(json_extract(prompt,'$.title') AS TEXT))='')`;
+    const rows = (before === undefined
+      ? this.db.prepare(`${base} ORDER BY created_at DESC, id DESC LIMIT ?`).all(capped)
+      : this.db.prepare(`${base} AND (created_at < ? OR (created_at = ? AND id < ?)) ORDER BY created_at DESC, id DESC LIMIT ?`)
+        .all(before.createdAt, before.createdAt, before.id, capped)) as Array<{ id: string; prompt: string; created_at: number }>;
+    return rows.flatMap(row => {
+      try {
+        const stored = JSON.parse(row.prompt) as { prompt?: unknown };
+        return typeof stored.prompt === 'string' && stored.prompt.trim() ? [{ searchId: row.id, prompt: stored.prompt, createdAt: row.created_at }] : [];
+      } catch { return []; }
+    });
+  }
   searchWorkContext(id:string):unknown { const row=this.db.prepare('SELECT context_json FROM search_work WHERE search_id=?').get(id) as {context_json:string}|undefined;return row?parse(row.context_json):undefined; }
   searchWorkLive(id:string,now:number):boolean { return !!this.db.prepare('SELECT 1 FROM search_work WHERE search_id=? AND owner IS NOT NULL AND lease_expires_at>?').get(id,now); }
   listSearches(limit=100, full=true): SearchRecord[] {

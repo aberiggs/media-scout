@@ -32,7 +32,7 @@ If Prowlarr is behind a reverse proxy, give it at least five minutes of read tim
 
 - **Manual search** is read-only. Describe what you want in **Search**, then review the set, coverage, and gaps. Submitting requires an explicit download client and confirmation of the whole set. Expired candidates require a new search.
 - **Dry-run** starts on and prevents submissions, but model and indexer requests still run and can incur costs. Monitoring and automatic downloads both start off.
-- To enable scheduled searches, turn on **Automatic monitoring** under **Settings → Automation and retries**. To allow scheduled submissions, also select the applicable TV/movie client, turn on **Allow automatic downloads**, and turn dry-run off. **Refresh Arr observations** does not start searches or downloads.
+- To enable scheduled searches, turn on **Automatic monitoring** under **Settings → Automation and retries**. To allow scheduled submissions, also select the applicable TV/movie client, turn on **Allow automatic downloads**, and turn dry-run off. **Check Arr now** does not start searches or downloads.
 - **Submitted** means Prowlarr accepted the request, not that the release downloaded or imported. Review receipts and check Arr and your download client before retrying anything uncertain. Scout never replays an interrupted or uncertain submission; later scheduled searches against fresh Arr observations can still find and select the same release.
 
 [Source setup and checks](src/README.md) · [Search, automation, and API reference](src/search/README.md) · [MCP stdio setup](src/mcp/README.md) · [MIT license](LICENSE)

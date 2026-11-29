@@ -15,6 +15,7 @@ import { openSearchStore, type SearchStore, type SearchRecord } from './store';
 import { enabledResearchServerConfigs } from './research-mcp';
 import { PROWLARR_INDEXERS_TIMEOUT_MS, PROWLARR_SEARCH_TIMEOUT_MS, prowlarrCandidateSnapshotSchema, type ProwlarrSearchInput } from './prowlarr-tools';
 import { defaultSettings, missingSettings, settingsSchema, type Settings } from './settings';
+import type { SearchLabeler } from './label';
 import { acquisitionRequestSchema, idempotencyKeySchema, searchRequestSchema, type SearchRequest, type SearchStatus } from './contracts';
 import type { Release } from '../types/prowlarr';
 import { ApiError } from '../http';
@@ -30,10 +31,13 @@ export interface SearchRuntimeOptions {
   now?: () => number;
   clients?: (settings: Settings) => RuntimeClients;
   initialSettings?: Settings;
+  labeler?: SearchLabeler;
+  runner?: typeof runAgentSearch;
+  retryWindowMs?: number;
 }
-export interface ActivityQuery { limit?: number; offset?: number; q?: string; status?: string; source?: 'manual' | 'automation' | 'arr'; kind?: 'tv' | 'movie' | 'other'; createdAtFrom?: string; createdAtTo?: string; downloadId?: string; downloadName?: string }
+export interface ActivityQuery { limit?: number; offset?: number; q?: string; status?: string; source?: 'manual' | 'automation' | 'arr' | 'acquisition'; kind?: 'tv' | 'movie' | 'other'; createdAtFrom?: string; createdAtTo?: string; downloadId?: string; downloadName?: string }
 export interface ActivityDownload { executionId: string; candidateId: string; title?: string; outcome: string }
-export interface ActivityItem { searchId: string; prompt: string; status: string; createdAt: string; finishedAt?: string; source: 'manual' | 'automation' | 'arr'; kind?: 'tv' | 'movie'; counts?: AgentSearchResult['counts']; submission?: { outcome: string; outcomes?: Array<{candidateId:string;outcome:string}> }; downloads?: ActivityDownload[] }
+export interface ActivityItem { searchId: string; prompt: string; title?: string; status: string; createdAt: string; finishedAt?: string; source: 'manual' | 'automation' | 'arr' | 'acquisition'; kind?: 'tv' | 'movie'; counts?: AgentSearchResult['counts']; submission?: { outcome: string; outcomes?: Array<{candidateId:string;outcome:string}> }; downloads?: ActivityDownload[] }
 export type AcquisitionStatus='queued'|'running'|'pending'|'submitted'|'partial'|'rejected'|'uncertain'|'dry-run'|'not-attempted'|'interrupted';
 export interface EffectiveCategory { effectiveCategory:string|null;categoryRouting:'direct'|'configured-mapping'|'default-category';categoryNote:string;releaseCategoryIds:number[] }
 export interface ExecutionConfirmation { confirmationId:string; searchId:string; planId:string; version:number; expiresAt:string; client:{id:number;name:string;protocol:string;defaultCategory:string|null;configuredCategories:Array<{clientCategory:string|null;categories:number[]|null}>}; dryRun:boolean; children:Array<{candidateId:string;title:string}&EffectiveCategory> }
@@ -80,7 +84,7 @@ function sanitizePrivateText<T>(value: T, secrets: string[]): T {
   return value;
 }
 export interface PublicSearchStatus {
-  searchId: string; status: string; createdAt: string; finishedAt?: string; prompt: string; source: 'manual' | 'arr' | 'automation'; manualExecutionEligible: boolean; manualExecutionBlockedReason?: string;
+  searchId: string; status: string; createdAt: string; finishedAt?: string; prompt: string; title: string; source: 'manual' | 'arr' | 'automation' | 'acquisition'; manualExecutionEligible: boolean; manualExecutionBlockedReason?: string;
   automationWorkload?: {selectedTargets:number;deferredTargets:number};
   automationPending?: boolean;
   acquisition?: { downloadClientId:number; status:AcquisitionStatus; code?:string };
@@ -106,7 +110,7 @@ function observationSource(provider: ArrProvider, settings: Settings): string | 
   const source = settings.integrations[provider];
   return source.url && source.apiKey ? arrFingerprint(provider, { id: provider, ...source }) : null;
 }
-type StoredPrompt = { version?: number; prompt?: string; kind?: string; request?: unknown; context?: unknown };
+type StoredPrompt = { version?: number; prompt?: string; title?: string; kind?: string; request?: unknown; context?: unknown };
 function readStoredPrompt(value: string): StoredPrompt {
   try {
     const parsed: unknown = JSON.parse(value);
@@ -129,6 +133,13 @@ function activityPromptPreview(prompt: string): string {
     if (count < ACTIVITY_PROMPT_LIMIT) end += character.length;
   }
   return prompt;
+}
+const ACTIVITY_TITLE_LIMIT = 180;
+/** Stored from the label call at acceptance; never show an acquisition's provider prompt. */
+function activityDisplayTitle(source: ActivityItem['source'], stored: StoredPrompt, prompt: string): string {
+  const storedTitle = typeof stored.title === 'string' ? stored.title.trim() : '';
+  const title = storedTitle || (source === 'acquisition' ? 'Acquisition search' : prompt.replace(/\s+/gu, ' ').trim());
+  return title.length > ACTIVITY_TITLE_LIMIT ? `${title.slice(0, ACTIVITY_TITLE_LIMIT - 1)}…` : title;
 }
 /** Release states that may have created a download; rejected, dry-run, and unsent children did not. */
 const ACTIVITY_DOWNLOAD_STATES = new Set(['sending', 'submitted', 'uncertain']);
@@ -168,6 +179,10 @@ function statusCode(error: unknown): number | undefined {
   if (!error || typeof error !== 'object') return;
   const value = 'statusCode' in error ? error.statusCode : 'status' in error ? error.status : undefined;
   return typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599 ? value : undefined;
+}
+export function recoveryStep(readyAt: number, cutoff: number, now: number): 'retry' | 'wait' | 'abandon' {
+  if (now >= cutoff || readyAt > cutoff) return 'abandon';
+  return readyAt <= now ? 'retry' : 'wait';
 }
 function retryAfterSeconds(error: unknown, now = Date.now()): number | undefined {
   if (!error || typeof error !== 'object') return;
@@ -221,9 +236,18 @@ export class SearchRuntime {
   private readonly mcpSessionCloseJobs = new Set<Promise<void>>();
   private readonly mcpOperations = new Set<Promise<unknown>>();
   private readonly executionOperations = new Set<Promise<unknown>>();
+  private readonly labelQueue = new Map<string, string>();
+  private readonly labelInFlight = new Set<string>();
+  private labelRunner: Promise<void> | null = null;
+  private labelCurrent: AbortController | null = null;
+  private readonly labelPreemptedSearches = new Set<string>();
+  private labelCursor: { createdAt: number; id: string } | null = null;
+  private readonly retryWindowMs: number;
+  private labelBackfill: Promise<{ labeled: number; remaining: number; busy: boolean }> | null = null;
 
   constructor(private readonly options: SearchRuntimeOptions) {
     this.clock = options.now ?? Date.now;
+    this.retryWindowMs = options.retryWindowMs ?? 60_000;
     this.store = options.store ?? openSearchStore(options.databasePath ?? 'data/media-scout-search.db');
     const saved = this.store.getSetting('application-settings');
     const parsed = settingsSchema.parse(saved ?? options.initialSettings ?? defaultSettings);
@@ -231,7 +255,7 @@ export class SearchRuntime {
     if(!this.store.hasLiveLease('automation-pass',this.clock()))this.store.interruptQueuedAutomation(this.clock());
     this.store.recoverExecutions(this.clock());
     this.maintain();
-    this.maintenanceTimer = setInterval(() => { try { this.maintain(); this.dispatchQueued(); } catch { /* Request paths surface database failures safely. */ } }, 1_000);
+    this.maintenanceTimer = setInterval(() => { try { this.maintain(); this.dispatchQueued(); this.runLabelQueue(); } catch { /* Request paths surface database failures safely. */ } }, 1_000);
     this.maintenanceTimer.unref();
     this.dispatchQueued();
   }
@@ -411,6 +435,101 @@ export class SearchRuntime {
     return operation;
   }
   missingSettings(settings = this.getSettings()): string[] { return missingSettings(settings); }
+  private searchCanDispatch(): boolean { return Boolean(this.internalMcpUrl) && this.missingSettings().length === 0 }
+  /** Queue the small, tool-free label call; it yields to every search and never blocks one. */
+  private queueLabel(searchId: string, prompt: string): void {
+    if (!this.options.labeler || this.closing || this.closed || !prompt.trim()) return;
+    this.labelQueue.set(searchId, prompt);
+    setImmediate(() => this.runLabelQueue());
+  }
+  private runLabelQueue(): void {
+    if (this.labelRunner || this.labelBackfill || this.closing || this.closed || !this.options.labeler) return;
+    if (this.jobs.size || this.pollJob) return;
+    if (this.searchCanDispatch() && this.store.hasQueuedForeground()) return;
+    if ((this.store.getProviderDeadline('model') ?? 0) > this.clock()) return;
+    const next = this.labelQueue.entries().next();
+    if (next.done) return;
+    const [searchId, prompt] = next.value;
+    this.labelQueue.delete(searchId);
+    this.labelRunner = (async () => {
+      const result = await this.labelOne(searchId, prompt);
+      // A search preempted this label; keep it for the next idle window.
+      if (result === 'aborted' && !this.closing && !this.closed) this.labelQueue.set(searchId, prompt);
+      else if (result === 'cooldown' && !this.closing && !this.closed) this.labelQueue.set(searchId, prompt);
+    })().finally(() => {
+      this.labelRunner = null;
+      this.runLabelQueue();
+    });
+  }
+  private async labelOne(searchId: string, prompt: string): Promise<'saved' | 'failed' | 'aborted' | 'cooldown'> {
+    if (!this.options.labeler || this.labelInFlight.size || this.closing || this.closed) return 'aborted';
+    if ((this.store.getProviderDeadline('model') ?? 0) > this.clock()) return 'cooldown';
+    const controller = new AbortController();
+    this.labelCurrent = controller;
+    this.labelInFlight.add(searchId);
+    try {
+      const settings = this.getSettings();
+      const safePrompt = safeText(prompt, promptSecrets(settings), true);
+      const title = await this.options.labeler({ prompt: safePrompt, model: settings.ai.model, settings, signal: controller.signal });
+      if (controller.signal.aborted || this.closing || this.closed) return 'aborted';
+      if (!title) return 'failed';
+      return this.store.setSearchTitle(searchId, safeText(title, promptSecrets(settings))) ? 'saved' : 'failed';
+    } catch { return controller.signal.aborted ? 'aborted' : 'failed'; }
+    finally {
+      this.labelInFlight.delete(searchId);
+      if (this.labelCurrent === controller) this.labelCurrent = null;
+    }
+  }
+  /** Let every label call settle before a search worker uses the shared model provider. */
+  private async yieldLabelsForSearch(searchId: string, signal: AbortSignal): Promise<boolean> {
+    if (!this.labelInFlight.size) return false;
+    this.labelPreemptedSearches.add(searchId);
+    this.labelCurrent?.abort();
+    while (this.labelInFlight.size) {
+      if (signal.aborted) throw signal.reason ?? new Error('Search interrupted');
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    return true;
+  }
+  private waitForRetry(ms: number, signal: AbortSignal): Promise<void> {
+    return new Promise((resolve, reject) => {
+      if (signal.aborted) { reject(signal.reason ?? new Error('Search interrupted')); return; }
+      let timer: ReturnType<typeof setTimeout>;
+      const onAbort = () => { clearTimeout(timer); reject(signal.reason ?? new Error('Search interrupted')); };
+      timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, Math.max(0, ms));
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+  /** Explicit, bounded backfill for history rows created before labels existed. */
+  labelMissingSearches(limit = 10): Promise<{ labeled: number; remaining: number; busy: boolean }> {
+    if (this.labelBackfill) return this.labelBackfill;
+    this.labelBackfill = (async () => {
+      const remaining = () => this.store.countSearchesMissingTitle();
+      if (!this.options.labeler || this.jobs.size || this.pollJob || this.labelRunner || this.labelInFlight.size
+        || (this.searchCanDispatch() && this.store.hasQueuedForeground())
+        || (this.store.getProviderDeadline('model') ?? 0) > this.clock()) return { labeled: 0, remaining: remaining(), busy: true };
+      const batch = Math.max(1, Math.min(limit, 10));
+      let rows = this.store.searchesMissingTitle(batch, this.labelCursor ?? undefined);
+      if (!rows.length && this.labelCursor !== null) {
+        this.labelCursor = null;
+        rows = this.store.searchesMissingTitle(batch);
+      }
+      let labeled = 0, attempts = 0;
+      for (const row of rows) {
+        if (attempts >= batch || this.closing || this.closed) break;
+        if (this.jobs.size || this.pollJob) break;
+        if (this.searchCanDispatch() && this.store.hasQueuedForeground()) break;
+        if (this.labelQueue.has(row.searchId) || this.labelInFlight.has(row.searchId)) continue;
+        attempts++;
+        const result = await this.labelOne(row.searchId, row.prompt);
+        if (result === 'aborted' || result === 'cooldown') break;
+        this.labelCursor = { createdAt: row.createdAt, id: row.searchId };
+        if (result === 'saved') labeled++;
+      }
+      return { labeled, remaining: remaining(), busy: false };
+    })().finally(() => { this.labelBackfill = null; });
+    return this.labelBackfill;
+  }
   saveSettings(value: unknown): { ok: true; settings: Settings } | { ok: false; issues: Array<{ path: PropertyKey[]; message: string; code: string }> } {
     const parsed = settingsSchema.safeParse(value);
     if (!parsed.success) return { ok: false, issues: parsed.error.issues.map(({ path, message, code }) => ({ path, message, code })) };
@@ -432,19 +551,24 @@ export class SearchRuntime {
     const searchId = randomUUID();
     this.store.enqueueSearch({ searchId, prompt: JSON.stringify({ version: 3, prompt }), now: this.clock(), source: 'manual' });
     this.dispatchQueued();
+    this.queueLabel(searchId, prompt);
     return { searchId, status: 'queued' };
   }
   async startAcquisition(input:{prompt:string;downloadClientId:number;idempotencyKey:string}):Promise<{searchId:string;status:'queued'}>{
     if(this.closed||this.closing)throw new Error('runtime-closed');
     const request=acquisitionRequestSchema.parse({prompt:input.prompt,downloadClientId:input.downloadClientId}),key=idempotencyKeySchema.parse(input.idempotencyKey);
     const hash=createHash('sha256').update(JSON.stringify({prompt:request.prompt,downloadClientId:request.downloadClientId})).digest('hex');
+    const settings=this.getSettings(), prompt=safeText(request.prompt,promptSecrets(settings),true);
     const accepted=this.store.acceptAcquisition({key,hash,now:this.clock(),snapshot:()=>{
-      const settings=this.getSettings(),source=sourceFingerprint('prowlarr',settings);
+      const source=sourceFingerprint('prowlarr',settings);
       if(!source)throw new Error('prowlarr-source-unavailable');
-      return {prompt:safeText(request.prompt,promptSecrets(settings),true),clientId:request.downloadClientId,sourceFingerprint:source,dryRun:settings.safety.dryRun};
+      return {prompt,clientId:request.downloadClientId,sourceFingerprint:source,dryRun:settings.safety.dryRun};
     }});
     if(accepted.status==='conflict')throw new Error('idempotency-conflict');
-    if(accepted.status==='created')setImmediate(()=>{try{this.dispatchQueued();}catch{/* Durable acceptance is independent of dispatcher health. */}});
+    if(accepted.status==='created'){
+      try { this.dispatchQueued(); } catch { /* Durable acceptance is independent of dispatcher health. */ }
+      this.queueLabel(accepted.searchId, prompt);
+    }
     return {searchId:accepted.searchId,status:'queued'};
   }
 
@@ -465,6 +589,7 @@ export class SearchRuntime {
     const searchContext=this.store.searchWorkContext(searchId) as {workload?:PublicSearchStatus['automationWorkload']}|undefined;
     const workload = searchContext?.workload;
     const savedSource=this.store.getSetting(`search-source:${searchId}`);
+    const source: PublicSearchStatus['source'] = savedSource === 'automation' ? 'automation' : savedSource === 'arr' ? 'arr' : savedSource === 'acquisition' ? 'acquisition' : 'manual';
     const queued = record.status === 'queued';
     const settings = queued ? this.getSettings() : undefined;
     const cooldown = queued ? ['prowlarr','model'].map(provider => this.store.getProviderDeadline(provider) ?? 0).reduce((a,b)=>Math.max(a,b),0) : 0;
@@ -492,11 +617,12 @@ export class SearchRuntime {
     const acquisitionStatus=acquisition?acquisitionProjectionStatus(record.status,journalOutcome,acquisition.stopCode,workOwner):undefined;
     return {
       searchId, status: record.status, createdAt: new Date(record.createdAt).toISOString(),
-      source: savedSource === 'automation' ? 'automation' : savedSource === 'arr' ? 'arr' : 'manual',
+      source,
       manualExecutionEligible: savedSource === 'manual' || (savedSource==='automation'&&!manualBlocked),
       ...(manualBlocked?{manualExecutionBlockedReason:manualBlocked}:{}),
       ...(acquisition&&acquisitionStatus?{acquisition:{downloadClientId:acquisition.clientId,status:acquisitionStatus,...(!journalOutcome&&acquisition.stopCode?{code:acquisition.stopCode}:{})}}:{}),
       ...(record.finishedAt === undefined ? {} : { finishedAt: new Date(record.finishedAt).toISOString() }), prompt,
+      title: safeText(activityDisplayTitle(source, stored, prompt), secrets),
       ...(savedSource === 'automation' && workload ? { automationWorkload: {
         selectedTargets: workload.selectedTargets, deferredTargets: workload.deferredTargets,
       } } : {}),
@@ -510,7 +636,7 @@ export class SearchRuntime {
     };
   }
 
-  activity(query: ActivityQuery = {}): { items: ActivityItem[]; total: number; retention: { days: 30; maxEntries: 10000 } } {
+  activity(query: ActivityQuery = {}): { items: ActivityItem[]; total: number; unlabeled: number; retention: { days: 30; maxEntries: 10000 } } {
     this.maintain();
     const limit = Math.max(1, Math.min(query.limit ?? 50, 100));
     const offset = Math.max(0, query.offset ?? 0);
@@ -530,7 +656,7 @@ export class SearchRuntime {
       if (total >= offset && items.length < limit) items.push(item);
       total++;
     }
-    return { items, total, retention: { days: 30, maxEntries: 10000 } };
+    return { items, total, unlabeled: this.store.countSearchesMissingTitle(), retention: { days: 30, maxEntries: 10000 } };
   }
 
   async downloadClients(): Promise<Array<{id:number;name:string;protocol:string;defaultCategory:string|null;categoryMap:Array<{clientCategory:string|null;categories:number[]|null}>}>> {
@@ -930,7 +1056,9 @@ export class SearchRuntime {
     this.store.setSetting(`automation-group-last:${selectedGroup![0]}`,now);
     const attemptDeadline = now + settings.monitoring.searchRetryMinutes * 60_000;
     for (const target of selectedTargets) this.store.setAutomationAttempt(target.key, { lastAttempt: now, failCount: priorFailures.get(target.key)??0, deadline: attemptDeadline, graceUntil: 0 });
-    const result = await this.executeWork(work, controller.signal);
+    const completion = this.executeWork(work, controller.signal);
+    this.queueLabel(searchId, prompt);
+    const result = await completion;
     if (!ownsPass()) return { observedAt: this.clock(), ran: false, reason: 'lease-lost' };
     let receipt:ExecutionReceipt|null=null, executionFailed=false;
     const arrSource=sourceFingerprint(first.provider,settings), prowlarrSource=sourceFingerprint('prowlarr',settings);
@@ -1028,15 +1156,18 @@ export class SearchRuntime {
   }
 
   async drain(): Promise<void> {
-    while (this.jobs.size || this.pollJob || this.mcpOperations.size || this.mcpSessionCloseJobs.size || this.executionOperations.size) {
+    while (this.jobs.size || this.pollJob || this.mcpOperations.size || this.mcpSessionCloseJobs.size || this.executionOperations.size || this.labelQueue.size || this.labelRunner || this.labelBackfill) {
+      this.runLabelQueue();
       await Promise.allSettled([
         ...this.jobs.values(),
         ...(this.pollJob ? [this.pollJob.then(() => undefined)] : []),
         ...this.mcpOperations,
         ...this.mcpSessionCloseJobs,
         ...this.executionOperations,
+        ...(this.labelRunner ? [this.labelRunner] : []),
+        ...(this.labelBackfill ? [this.labelBackfill.then(() => undefined)] : []),
       ]);
-      if (this.jobs.size || this.pollJob || this.mcpOperations.size || this.mcpSessionCloseJobs.size || this.executionOperations.size) await new Promise(resolve => setTimeout(resolve, 25));
+      if (this.jobs.size || this.pollJob || this.mcpOperations.size || this.mcpSessionCloseJobs.size || this.executionOperations.size || this.labelQueue.size || this.labelRunner || this.labelBackfill) await new Promise(resolve => setTimeout(resolve, 25));
     }
   }
   async close(): Promise<void> {
@@ -1052,6 +1183,8 @@ export class SearchRuntime {
   quiesce(): void {
     if (this.closed || this.closing) return;
     this.closing = true;
+    this.labelCurrent?.abort();
+    this.labelQueue.clear();
     this.passController?.abort();
     for (const controller of this.workerControllers.values()) controller.abort(new Error('runtime-closed'));
     for (const token of [...this.prowlarrCapabilities.keys()]) this.revokeProwlarrMcpCapability(token);
@@ -1141,7 +1274,9 @@ export class SearchRuntime {
     const media = stored.kind ?? oldContext?.kind ?? oldRequest?.kind;
     const kind = media === 'tv' || media === 'show' ? 'tv' : media === 'movie' ? 'movie' : undefined;
     const savedSource = this.store.getSetting(`search-source:${record.searchId}`);
-    return { searchId: record.searchId, prompt: activityPromptPreview(prompt), status: record.status, createdAt: new Date(record.createdAt).toISOString(), ...(record.finishedAt === undefined ? {} : { finishedAt: new Date(record.finishedAt).toISOString() }), source: savedSource === 'automation' || savedSource === 'arr' ? savedSource : 'manual', ...(kind ? { kind } : {}), ...(result?.counts ? { counts: result.counts } : {}), ...(submission ? { submission: { outcome: submission.outcome, outcomes: submission.outcomes } } : {}), ...(downloads.length ? { downloads } : {}) };
+    const source: ActivityItem['source'] = savedSource === 'automation' || savedSource === 'arr' || savedSource === 'acquisition' ? savedSource : 'manual';
+    const title = safeText(activityDisplayTitle(source, stored, prompt), secrets);
+    return { searchId: record.searchId, prompt: activityPromptPreview(prompt), title, status: record.status, createdAt: new Date(record.createdAt).toISOString(), ...(record.finishedAt === undefined ? {} : { finishedAt: new Date(record.finishedAt).toISOString() }), source, ...(kind ? { kind } : {}), ...(result?.counts ? { counts: result.counts } : {}), ...(submission ? { submission: { outcome: submission.outcome, outcomes: submission.outcomes } } : {}), ...(downloads.length ? { downloads } : {}) };
   }
   private clients(settings: Settings): RuntimeClients {
     if (this.options.clients) return this.options.clients(settings);
@@ -1179,6 +1314,7 @@ export class SearchRuntime {
         const owner = this.store.newOwner();
         const work = this.store.claimNextSearch(owner, this.clock(), 900_000);
         if (!work) break;
+        if (this.labelInFlight.size) { this.labelPreemptedSearches.add(work.searchId); this.labelCurrent?.abort(); }
         void this.executeWork(work).catch(() => undefined);
       }
     } finally { this.dispatching = false; }
@@ -1195,6 +1331,7 @@ export class SearchRuntime {
     let stagedPlan: ReleaseSet | undefined;
     let modelTurns = 0;
     let capability: { token: string; expiresAt: number } | undefined;
+    let preemptedLabel = false;
     const controller = new AbortController();
     const abort = () => controller.abort(externalSignal?.reason ?? new Error('Search interrupted'));
     if (externalSignal?.aborted) abort(); else externalSignal?.addEventListener('abort', abort, { once: true });
@@ -1215,6 +1352,8 @@ export class SearchRuntime {
     let receivedProwlarrSearch = false;
     const receivedObservations = new Map<string, number>();
     try {
+      preemptedLabel = this.labelPreemptedSearches.delete(work.searchId);
+      preemptedLabel = (await this.yieldLabelsForSearch(work.searchId, controller.signal)) || preemptedLabel;
       if (!this.internalMcpUrl) throw new Error('daemon-mcp-unavailable');
       const stored = readStoredPrompt(work.prompt);
       const privateValues = promptSecrets(settings);
@@ -1230,7 +1369,7 @@ export class SearchRuntime {
       if (!this.store.ownsSearch(work.searchId, work.owner, this.clock())) throw new Error('search-ownership-lost');
       capability = this.createProwlarrMcpCapability(work.searchId, ttl, work.owner);
       let searches = 0;
-      const plan = await runAgentSearch({
+      const searchOptions = {
         client: new OpenRouter({
           apiKey: settings.ai.apiKey,
           serverURL: settings.ai.baseUrl,
@@ -1281,7 +1420,27 @@ export class SearchRuntime {
         ownsSearch: () => !this.closing && !this.closed && this.store.ownsSearch(work.searchId, work.owner, this.clock()) && this.clock() < deadline && !controller.signal.aborted,
         sanitizeFinalizerInput: raw => sanitizePrivateText(raw, [...privateValues, capability!.token]),
         onFinalize: result => { stagedPlan = result; },
-      });
+      } as Parameters<typeof runAgentSearch>[0];
+      let plan: ReleaseSet;
+      for (let attempt = 0; ; attempt++) {
+        try { plan = await (this.options.runner ?? runAgentSearch)(searchOptions); break; }
+        catch (error) {
+          const recoverable = attempt === 0 && preemptedLabel && statusCode(error) === 429 && modelTurns === 0 && !receivedProwlarrSearch && !controller.signal.aborted;
+          if (!recoverable) throw error;
+          const retrySeconds = retryAfterSeconds(error, this.clock()) ?? 60;
+          const providerReadyAt = this.clock() + retrySeconds * 1000;
+          this.store.setProviderDeadline('model', Math.max(this.store.getProviderDeadline('model') ?? 0, providerReadyAt));
+          const recoveryCutoff = this.clock() + this.retryWindowMs;
+          for (;;) {
+            const readyAt = this.store.getProviderDeadline('model') ?? 0;
+            const step = recoveryStep(readyAt, recoveryCutoff, this.clock());
+            if (step === 'abandon') throw error;
+            if (step === 'retry') break;
+            if (deadline - this.clock() <= readyAt - this.clock() + 5_000) throw error;
+            await this.waitForRetry(readyAt - this.clock(), controller.signal);
+          }
+        }
+      }
       if (this.closing || this.closed || controller.signal.aborted || !this.store.ownsSearch(work.searchId, work.owner, this.clock()) || this.clock() >= deadline) throw controller.signal.reason ?? new Error('Search ownership lost before finalization');
       if (stagedPlan !== plan) throw new Error('finalization-not-staged');
       const research = this.prowlarrCapabilities.get(capability.token);
@@ -1328,6 +1487,7 @@ export class SearchRuntime {
     } finally {
       clearInterval(heartbeat);
       clearTimeout(deadlineTimer);
+      this.labelPreemptedSearches.delete(work.searchId);
       externalSignal?.removeEventListener('abort', abort);
       this.workerControllers.delete(work.searchId);
       if (capability) this.revokeProwlarrMcpCapability(capability.token);

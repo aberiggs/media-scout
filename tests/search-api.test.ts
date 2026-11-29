@@ -108,7 +108,7 @@ describe('search-first HTTP contract', () => {
     expect((await post('bad-client',{...payload,downloadClientId:0})).status).toBe(400);
     await runtime.drain();
     const detail=await fetch(`${base}${firstBody.statusUrl}`);
-    expect(await detail.json()).toMatchObject({ source: 'manual', manualExecutionEligible: false, acquisition: { downloadClientId: 7 } });
+    expect(await detail.json()).toMatchObject({ source: 'acquisition', manualExecutionEligible: false, acquisition: { downloadClientId: 7 } });
   });
   it('deduplicates before requiring configuration and never turns a durable acceptance into an error',async()=>{
     const {app,runtime}=await fixture();

@@ -8,7 +8,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { buildStack, type Stack } from './compose';
 import { loadConfig } from './config';
-import { acquisitionRequestSchema, idempotencyKeySchema, searchRequestSchema, activityStatusSchema, activityDownloadIdSchema, activityDownloadNameSchema, airingOffsetSchema } from './search/contracts';
+import { acquisitionRequestSchema, idempotencyKeySchema, searchRequestSchema, activityStatusSchema, activitySourceSchema, activityDownloadIdSchema, activityDownloadNameSchema, airingOffsetSchema } from './search/contracts';
 import { missingSettings, type Settings } from './settings';
 import { createProwlarrMcpServer } from './search/prowlarr-mcp';
 import { LEGACY_DATABASE_ERROR } from './search/store';
@@ -18,7 +18,7 @@ declare module 'fastify' { interface FastifyInstance { refreshScheduler?: () => 
 const identifier = z.string().trim().min(1).max(200);
 const prepareExecutionSchema=z.object({searchId:identifier,planId:identifier,version:z.number().int().positive(),candidateIds:z.array(identifier).min(1).max(100),downloadClientId:z.number().int().positive()}).strict();
 const commitExecutionSchema=z.object({confirmationId:identifier,searchId:identifier,planId:identifier,version:z.number().int().positive(),idempotencyKey:identifier}).strict();
-const activityQuery = z.object({ limit: z.coerce.number().int().min(1).max(100).default(50), offset: z.coerce.number().int().min(0).max(1_000_000).default(0), q: z.string().max(200).optional(), status: activityStatusSchema.optional(), source: z.enum(['manual', 'automation', 'arr']).optional(), kind: z.enum(['tv', 'movie', 'other']).optional(), createdAtFrom: z.string().max(40).datetime({ offset: true }).optional(), createdAtTo: z.string().max(40).datetime({ offset: true }).optional(), downloadId: activityDownloadIdSchema.optional(), downloadName: activityDownloadNameSchema.optional() }).strict().refine(q => !q.createdAtFrom || !q.createdAtTo || Date.parse(q.createdAtFrom) <= Date.parse(q.createdAtTo), { message: 'createdAtFrom must be on or before createdAtTo' });
+const activityQuery = z.object({ limit: z.coerce.number().int().min(1).max(100).default(50), offset: z.coerce.number().int().min(0).max(1_000_000).default(0), q: z.string().max(200).optional(), status: activityStatusSchema.optional(), source: activitySourceSchema.optional(), kind: z.enum(['tv', 'movie', 'other']).optional(), createdAtFrom: z.string().max(40).datetime({ offset: true }).optional(), createdAtTo: z.string().max(40).datetime({ offset: true }).optional(), downloadId: activityDownloadIdSchema.optional(), downloadName: activityDownloadNameSchema.optional() }).strict().refine(q => !q.createdAtFrom || !q.createdAtTo || Date.parse(q.createdAtFrom) <= Date.parse(q.createdAtTo), { message: 'createdAtFrom must be on or before createdAtTo' });
 function mutationAllowed(request: { headers: Record<string, string | string[] | undefined> }): boolean {
   if (request.headers['sec-fetch-site'] === 'cross-site') return false;
   if (typeof request.headers.origin === 'string') {
@@ -208,6 +208,7 @@ export async function buildApp(stack: Stack, options: { webRoot?: string } = {})
     const raw = Object.fromEntries(Object.entries(request.query as Record<string, unknown>).filter(([key, value]) => value !== '' || key === 'downloadId' || key === 'downloadName'));
     return runtime.activity(activityQuery.parse(raw));
   });
+  app.post('/api/v2/activity/labels', async () => runtime.labelMissingSearches(10));
   app.get('/api/v2/download-clients', async () => ({ items: await runtime.downloadClients() }));
   app.post('/api/v2/executions/prepare', async (request,reply) => {
     try { return await runtime.prepareExecution(prepareExecutionSchema.parse(request.body)); }

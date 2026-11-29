@@ -93,7 +93,16 @@ release title, and outcome. Use its `searchId` with `GET /api/v2/searches/:id` f
 the full prompt and plan. Rejected, dry-run, and unsent candidates are not downloads,
 and correlation expires with Activity history.
 Activity prompt previews are capped at 240 Unicode code points; `q` still searches
-the full stored prompt, while search detail retains its exact text.
+the full stored prompt, while search detail retains its exact text. Each accepted
+search also starts one small, tool-free model call that writes a short Activity
+title from the request. It has no Prowlarr or research tools, cannot change the
+search, and a failure only falls back to the sanitized request preview.
+`POST /api/v2/activity/labels` labels up to ten older rows without titles and
+returns `{"labeled":n,"remaining":n,"busy":boolean}`; Activity reports the
+`unlabeled` count. Backfill covers version-3 prompt records; legacy record
+shapes keep their sanitized request preview. The generated title is sent from
+the saved request text to the configured model, so the Activity action says so.
+Acquisition rows use `source: "acquisition"` and remain read-only.
 
 ## Trusted server-to-server acquisition
 

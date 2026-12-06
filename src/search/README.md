@@ -150,7 +150,8 @@ scheduler. It does not record an automation attempt, change Arr, or make the ite
 eligible, so automation remains off for that target.
 `POST /api/v2/automation/targets/:targetId/search` returns
 `{searchId,status:"queued"}` and 404 when the item is no longer in the saved
-observations.
+watch list, for example because it now has a file, is unmonitored, or the
+connection changed.
 
 For a Sonarr show that airs earlier than listed, use the gear next to the show to
 set **Hours early**. `PUT /api/v2/automation/airing-offsets/:titleId` accepts `{"hoursEarly":72}`

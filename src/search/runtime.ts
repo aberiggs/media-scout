@@ -542,17 +542,47 @@ export class SearchRuntime {
     return { ok: true, settings: parsed.data };
   }
 
+  private enqueueManualSearch(prompt: string, kind?: 'tv' | 'movie'): { searchId: string; status: 'queued' } {
+    const searchId = randomUUID();
+    this.store.enqueueSearch({ searchId, prompt: JSON.stringify({ version: 3, prompt, ...(kind ? { kind } : {}) }), now: this.clock(), source: 'manual' });
+    this.dispatchQueued();
+    this.queueLabel(searchId, prompt);
+    return { searchId, status: 'queued' };
+  }
   async startSearch(request: SearchRequest): Promise<{ searchId: string; status: 'queued' }> {
     if (this.closed || this.closing) throw new Error('runtime-closed');
     if (!this.internalMcpUrl) throw new Error('daemon-mcp-unavailable');
     const settings = this.getSettings();
     const effective = searchRequestSchema.parse(request);
     const prompt = safeText(effective.prompt, promptSecrets(settings), true);
-    const searchId = randomUUID();
-    this.store.enqueueSearch({ searchId, prompt: JSON.stringify({ version: 3, prompt }), now: this.clock(), source: 'manual' });
-    this.dispatchQueued();
-    this.queueLabel(searchId, prompt);
-    return { searchId, status: 'queued' };
+    return this.enqueueManualSearch(prompt);
+  }
+  /** Start a manual search from a saved automation item with the scheduler's prompt format. */
+  async startAutomationItemSearch(targetId: string): Promise<{ searchId: string; status: 'queued' }> {
+    if (this.closed || this.closing) throw new Error('runtime-closed');
+    if (!this.internalMcpUrl) throw new Error('daemon-mcp-unavailable');
+    const settings = this.getSettings();
+    const target = this.findObservedTarget(targetId, settings);
+    if (!target) throw new Error('automation-target-not-found');
+    let brief: ReturnType<typeof buildAutomationPrompt>;
+    try {
+      brief = buildAutomationPrompt({ targets: [target], preferences: settings.ai.preferences, secrets: promptSecrets(settings) });
+    } catch { throw new Error('automation-prompt-unavailable'); }
+    return this.enqueueManualSearch(safeText(brief.prompt, promptSecrets(settings), true), brief.kind);
+  }
+  private findObservedTarget(targetId: string, settings: Settings): ArrTarget | null {
+    for (const provider of ['sonarr', 'radarr'] as const) {
+      const cached = this.store.getObservation(provider);
+      const payload = cached?.payload as ProviderObservation | undefined;
+      if (!cached?.complete || !payload?.targets) continue;
+      const source = observationSource(provider, settings);
+      const sourceMatches = payload.sourceFingerprint === undefined
+        ? !payload.targets.some(target => target.sourceFingerprint !== source) : payload.sourceFingerprint === source;
+      if (!sourceMatches) continue;
+      const target = payload.targets.find(item => this.targetId(item) === targetId);
+      if (target) return target;
+    }
+    return null;
   }
   async startAcquisition(input:{prompt:string;downloadClientId:number;idempotencyKey:string}):Promise<{searchId:string;status:'queued'}>{
     if(this.closed||this.closing)throw new Error('runtime-closed');

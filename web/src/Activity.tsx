@@ -19,6 +19,8 @@ const automationStatusLabel: Record<string, string> = {
   missing: 'Missing', downloading: 'Downloading', grace: 'Waiting for import', cooldown: 'Retry cooldown',
   backoff: 'Retry backoff', upcoming: 'Upcoming', 'no-air-date': 'No air date', 'waiting-for-radarr': 'Waiting for Radarr',
 }
+const waitingStatuses = new Set(['upcoming', 'no-air-date', 'waiting-for-radarr'])
+const isWaitingItem = (item: AutomationItem) => waitingStatuses.has(item.status)
 const activityStatusOptions = ['queued', 'running', 'matched', 'no-match', 'needs-input', 'budget-exhausted', 'failed', 'interrupted', 'dry-run', 'submitted', 'partial', 'rejected', 'uncertain', 'not-attempted', 'deferred'] as const
 
 export function ActivityPage({ onOpenSearch }: { onOpenSearch(id: string): void }) {
@@ -89,7 +91,8 @@ export function AutomationPage({ settings, onOpenSearch }: { settings: Settings;
   const [data, setData] = useState<Automation | null>(null), [error, setError] = useState('')
   const [history, setHistory] = useState<ActivityItem[]>([]), [historyError, setHistoryError] = useState(''), [historyLoading, setHistoryLoading] = useState(true)
   const [busy, setBusy] = useState(false), [notice, setNotice] = useState('')
-  const [saving, setSaving] = useState(false)
+  const [saving, setSaving] = useState(false), [starting, setStarting] = useState<string | null>(null)
+  const [showWaiting, setShowWaiting] = useState(false)
   const [selected, setSelected] = useState<{ id: string; title: string; saved: number; items: AutomationItem[] } | null>(null)
   const opener = useRef<HTMLButtonElement | null>(null), watchHeading = useRef<HTMLHeadingElement | null>(null)
   useEffect(() => { if (!selected && opener.current) { (opener.current.isConnected ? opener.current : watchHeading.current)?.focus(); opener.current = null } }, [selected])
@@ -115,6 +118,18 @@ export function AutomationPage({ settings, onOpenSearch }: { settings: Settings;
     } catch (failure) { setError(failure instanceof Error ? failure.message : 'Poll failed.') }
     finally { setBusy(false) }
   }
+  async function searchItem(item: AutomationItem) {
+    if (starting) return
+    setStarting(item.targetId); setError(''); setNotice('')
+    try {
+      const response = await fetch(`/api/v2/automation/targets/${encodeURIComponent(item.targetId)}/search`, { method: 'POST' })
+      const body = await response.json().catch(() => ({})) as { searchId?: unknown; error?: unknown }
+      if (!response.ok || typeof body.searchId !== 'string') throw new Error(typeof body.error === 'string' ? body.error : 'The manual search could not start. Check Activity before trying again.')
+      onOpenSearch?.(body.searchId)
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : 'The manual search could not start.')
+    } finally { setStarting(null) }
+  }
   async function saveOffset(titleId: string, hoursEarly: number) {
     ++viewVersion.current
     setSaving(true)
@@ -138,6 +153,10 @@ export function AutomationPage({ settings, onOpenSearch }: { settings: Settings;
     group.hoursEarly = offset.hoursEarly; groups.set(offset.titleId, group)
   }
   const orderedGroups = [...groups].sort(([, a], [, b]) => Number(b.items.some(item => item.eligible)) - Number(a.items.some(item => item.eligible)) || a.title.localeCompare(b.title))
+  const isWaitingGroup = (group: { items: AutomationItem[] }) => group.items.length > 0 && group.items.every(isWaitingItem)
+  const currentGroups = orderedGroups.filter(([, group]) => !isWaitingGroup(group))
+  const waitingGroups = orderedGroups.filter(([, group]) => isWaitingGroup(group))
+  const waitingItemCount = waitingGroups.reduce((total, [, group]) => total + group.items.length, 0)
   const configuredProviders = data?.providers.filter(provider => provider.error !== 'not-configured') ?? []
   const observationsComplete = configuredProviders.length > 0 && configuredProviders.every(provider => provider.known && !provider.unknownSeriesIds?.length && provider.unidentifiedQueueRows === 0)
   return <>
@@ -152,12 +171,23 @@ export function AutomationPage({ settings, onOpenSearch }: { settings: Settings;
       <section className="settings-card"><div className="section-heading"><div className="section-icon"><Database size={17}/></div><div className="section-title"><h2>Arr observations</h2><p>Saved observations from your last Arr check. “Check Arr now” reads Sonarr and Radarr without searching or downloading.</p></div></div><div className="section-body provider-grid">{data.providers.map(provider => { const stale = Boolean(provider.observedAt && Date.now() - Date.parse(provider.observedAt) > 86_400_000); return <article className="provider-card" key={provider.provider}><div className={`provider-icon ${provider.known && !stale ? 'known' : 'unknown'}`}>{provider.provider.toLowerCase().includes('sonarr') ? <Tv size={17}/> : <Film size={17}/>}</div><div className="provider-main"><div className="provider-heading"><h3>{provider.provider}</h3><span className={`ops-status ${!provider.known || stale ? 'status-amber' : 'status-quiet'}`}>{!provider.known ? 'Not observed' : stale ? 'Old observation' : 'Observed'}</span></div><p>{provider.observedAt ? `Last observed ${date(provider.observedAt)}` : 'Never observed'}</p>{provider.error && <p className="provider-error">{provider.error}</p>}{!!provider.unknownSeriesIds?.length && <p>Some episode inventories are unknown ({provider.unknownSeriesIds.join(', ')}).</p>}{provider.unidentifiedQueueRows > 0 && <p>{provider.unidentifiedQueueRows} unidentified queue rows</p>}</div></article> })}</div></section>
       <section className="settings-card automation-watch"><div className="section-heading"><div className="section-icon"><Film size={17}/></div><div className="section-title"><h2 ref={watchHeading} tabIndex={-1}>Items to watch</h2><p>Monitored shows and movies that are missing files.</p></div></div>
         {!observationsComplete && orderedGroups.length > 0 && <p className="automation-incomplete field-hint">One or more sources could not be fully checked, so this list may be incomplete. Check Arr now or review Settings.</p>}
-        {!orderedGroups.length ? <div className="ops-state-panel ops-empty"><span className="ops-empty-mark"><CheckCircle2 size={19}/></span><h2>{observationsComplete ? 'No missing items in the saved observations' : 'No saved observations to show'}</h2><p>{observationsComplete ? 'No missing items or pending checks in the saved observations. Check Arr again later.' : 'One or more sources could not be fully checked, so this list may be incomplete. Check Arr now or review Settings.'}</p></div> : <>
+        {!orderedGroups.length ? <div className="ops-state-panel ops-empty"><span className="ops-empty-mark"><CheckCircle2 size={19}/></span><h2>{observationsComplete ? 'No missing items in the saved observations' : 'No saved observations to show'}</h2><p>{observationsComplete ? 'No missing items or pending checks in the saved observations. Check Arr again later.' : 'One or more sources could not be fully checked, so this list may be incomplete. Check Arr now or review Settings.'}</p></div> : currentGroups.length ? <>
           <div className="watch-title-row watch-column-head" aria-hidden="true"><div className="watch-title-grid"><span className="watch-title">Title</span><span className="watch-count">Missing</span><span className="watch-next">Next check</span></div></div>
-          {orderedGroups.map(([id, group]) => <WatchGroup key={id} id={id} group={group} optionsDisabled={saving || busy}
+          {currentGroups.map(([id, group]) => <WatchGroup key={id} id={id} group={group} optionsDisabled={saving || busy} onSearchItem={searchItem} startingTargetId={starting}
             onOptions={group.kind === 'tv' ? (button, items) => { opener.current = button; setSelected({ id, title: group.title, saved: group.hoursEarly, items }) } : undefined}/>)}
-        </>}
+        </> : <p className="ops-state-panel">Nothing is actionable right now. Waiting items are listed below.</p>}
       </section>
+      {waitingGroups.length > 0 && <section className="settings-card automation-watch automation-waiting"><div className="section-heading"><div className="section-icon"><Clock3 size={17}/></div><div className="section-title"><h2>Waiting for air date or release</h2><p>Monitored targets that are not eligible yet. Searching one starts a manual search and does not trigger automation.</p></div></div><div className="section-body">
+        <button type="button" className="watch-waiting-toggle" aria-expanded={showWaiting} aria-controls="automation-waiting-list" onClick={() => setShowWaiting(value => !value)}>
+          <ChevronRight className="watch-chevron" aria-hidden="true" size={15}/>
+          <span>{showWaiting ? 'Hide' : 'Show'} {waitingGroups.length} {waitingGroups.length === 1 ? 'title' : 'titles'} · {waitingItemCount} {waitingItemCount === 1 ? 'item' : 'items'}</span>
+        </button>
+        <div id="automation-waiting-list" hidden={!showWaiting}>
+          <div className="watch-title-row watch-column-head" aria-hidden="true"><div className="watch-title-grid"><span className="watch-title">Title</span><span className="watch-count">Waiting</span><span className="watch-next">Next check</span></div></div>
+          {waitingGroups.map(([id, group]) => <WatchGroup key={id} id={id} group={group} optionsDisabled={saving || busy} onSearchItem={searchItem} startingTargetId={starting}
+            onOptions={group.kind === 'tv' ? (button, items) => { opener.current = button; setSelected({ id, title: group.title, saved: group.hoursEarly, items }) } : undefined}/>)}
+        </div>
+      </div></section>}
        <section className="settings-card"><div className="section-heading"><div className="section-icon"><ActivityIcon size={17}/></div><div className="section-title"><h2>Recent automated searches</h2><p>Open a saved search to inspect its plan and durable receipt.</p></div></div>{historyLoading ? <p role="status" className="ops-state-panel">Loading automated search history…</p> : historyError ? <p role="alert" className="ops-state-panel">{historyError}</p> : history.length ? <div className="ops-activity-list">{history.map(item => <article className="ops-activity-row" key={item.searchId}><div className="ops-activity-top"><strong className="prompt-preview">{item.title ?? item.prompt}</strong><span className="ops-status">{statusLabel(item.status)}</span></div><button className="text-button activity-open" type="button" onClick={() => onOpenSearch?.(item.searchId)}>View search details</button></article>)}</div> : <p className="ops-state-panel">No automated searches recorded yet.</p>}</section>
     </>}
     </div><aside className="right-rail automation-rail" aria-label="Automation guidance">
@@ -167,19 +197,28 @@ export function AutomationPage({ settings, onOpenSearch }: { settings: Settings;
   </>
 }
 
-function WatchGroup({ id, group, optionsDisabled, onOptions }: {
+function WatchGroup({ id, group, optionsDisabled, onOptions, onSearchItem, startingTargetId }: {
   id: string; group: { title: string; kind: 'tv' | 'movie'; items: AutomationItem[] }; optionsDisabled: boolean;
   onOptions?(button: HTMLButtonElement, items: AutomationItem[]): void;
+  onSearchItem(item: AutomationItem): void; startingTargetId?: string | null;
 }) {
-  const [expandedChoice, setExpanded] = useState<boolean>()
+  const [expandedChoice, setExpanded] = useState<boolean>(), [showWaiting, setShowWaiting] = useState(false)
   const ordered = [...group.items].sort((a, b) => Number(b.eligible) - Number(a.eligible) || (a.nextAttemptAt ?? a.eligibleAt ?? '9999').localeCompare(b.nextAttemptAt ?? b.eligibleAt ?? '9999'))
-  const futureOnly = ordered.length > 0 && ordered.every(item => item.status === 'upcoming' || item.status === 'no-air-date')
+  const current = ordered.filter(item => !isWaitingItem(item)), waiting = ordered.filter(isWaitingItem)
+  const futureOnly = ordered.length > 0 && current.length === 0
   const expanded = expandedChoice ?? !futureOnly
   const ready = ordered.some(item => item.eligible)
-  const nextAt = ready ? undefined : ordered.map(item => item.nextAttemptAt ?? (item.status === 'upcoming' ? item.eligibleAt : undefined)).filter((value): value is string => !!value).sort()[0]
+  const nextPool = current.length ? current : waiting
+  const nextAt = ready ? undefined : nextPool.map(item => item.nextAttemptAt ?? (item.status === 'upcoming' ? item.eligibleAt : undefined)).filter((value): value is string => !!value).sort()[0]
   const next = ready ? 'Next eligible poll' : nextAt ? shortWatchDate(nextAt) : futureOnly ? 'Waiting for air date' : undefined
   const unit = group.kind === 'movie' ? 'movie' : 'episode'
   const labelId = `watch-title-${id}`, detailsId = `watch-details-${id}`
+  const itemLabel = (item: AutomationItem) => item.kind === 'tv' ? `${item.title} season ${item.seasonNumber ?? '?'} episode ${item.episodeNumber ?? '?'}` : item.title
+  const row = (item: AutomationItem) => <article className="ops-work-row" key={item.targetId}><div className="ops-media-icon">{item.kind === 'tv' ? <Tv size={16}/> : <Film size={16}/>}</div><div className="ops-work-main"><div className="ops-work-title"><h3>{item.kind === 'tv' ? `Season ${item.seasonNumber ?? '?'} · Episode ${item.episodeNumber ?? '?'}` : item.title}</h3><span className={`ops-status ${item.eligible ? 'status-mint' : 'status-amber'}`}>{automationStatusLabel[item.status] ?? item.status}</span></div><p className="ops-work-meta">Observed {date(item.observedAt)} · {item.eligible ? 'Eligible' : 'Not currently eligible'}</p>
+    <p className="ops-work-meta">Next attempt: {item.nextAttemptAt ? date(item.nextAttemptAt) : item.eligible ? 'Next eligible poll' : item.status === 'upcoming' && item.eligibleAt ? `After ${date(item.eligibleAt)}` : item.status === 'no-air-date' ? 'Waiting for air date' : item.status === 'waiting-for-radarr' ? 'Waiting for Radarr' : item.status === 'downloading' ? 'In Arr queue' : 'Waiting for next check'}{item.lastAttemptAt && ` · Last attempt ${date(item.lastAttemptAt)}`}</p></div>
+    <div className="ops-work-actions"><button type="button" className="icon-button" aria-label={`Search for ${itemLabel(item)} now`} title="Start a manual search with your automation prompt. Automation is not triggered." disabled={startingTargetId != null} onClick={() => onSearchItem(item)}>{startingTargetId === item.targetId ? <RefreshCw className="spin" size={15}/> : <SearchIcon size={15}/>}</button></div>
+  </article>;
+  const rows = (items: AutomationItem[]) => <div className="ops-work-list">{items.map(row)}</div>;
   return <article className="automation-group">
     <div className="watch-title-row">
       <button type="button" className="watch-title-grid watch-disclosure" aria-labelledby={labelId} aria-describedby={`${labelId}-count${next ? ` ${labelId}-next` : ''}`}
@@ -195,8 +234,16 @@ function WatchGroup({ id, group, optionsDisabled, onOptions }: {
         title="Options" disabled={optionsDisabled} onClick={event => onOptions(event.currentTarget, ordered)}><Gear size={17} aria-hidden="true"/></button>}
     </div>
     <div id={detailsId} hidden={!expanded}>
-      {!ordered.length ? <p className="automation-incomplete field-hint">No missing episodes in the saved observations.</p> : <div className="ops-work-list">{ordered.map(item => <article className="ops-work-row" key={item.targetId}><div className="ops-media-icon">{item.kind === 'tv' ? <Tv size={16}/> : <Film size={16}/>}</div><div className="ops-work-main"><div className="ops-work-title"><h3>{item.kind === 'tv' ? `Season ${item.seasonNumber ?? '?'} · Episode ${item.episodeNumber ?? '?'}` : item.title}</h3><span className={`ops-status ${item.eligible ? 'status-mint' : 'status-amber'}`}>{automationStatusLabel[item.status] ?? item.status}</span></div><p className="ops-work-meta">Observed {date(item.observedAt)} · {item.eligible ? 'Eligible' : 'Not currently eligible'}</p>
-        <p className="ops-work-meta">Next attempt: {item.nextAttemptAt ? date(item.nextAttemptAt) : item.eligible ? 'Next eligible poll' : item.status === 'upcoming' && item.eligibleAt ? `After ${date(item.eligibleAt)}` : item.status === 'no-air-date' ? 'Waiting for air date' : item.status === 'waiting-for-radarr' ? 'Waiting for Radarr' : item.status === 'downloading' ? 'In Arr queue' : 'Waiting for next check'}{item.lastAttemptAt && ` · Last attempt ${date(item.lastAttemptAt)}`}</p></div></article>)}</div>}
+      {!ordered.length ? <p className="automation-incomplete field-hint">No missing episodes in the saved observations.</p> : <>
+        {current.length > 0 && rows(current)}
+        {waiting.length > 0 && (current.length === 0 ? rows(waiting) : <>
+          <button type="button" className="watch-waiting-toggle" aria-expanded={showWaiting} aria-controls={`${detailsId}-waiting`} onClick={() => setShowWaiting(value => !value)}>
+            <ChevronRight className="watch-chevron" aria-hidden="true" size={15}/>
+            <span>{showWaiting ? 'Hide' : 'Show'} {waiting.length} waiting for air date or release</span>
+          </button>
+          <div id={`${detailsId}-waiting`} hidden={!showWaiting}>{rows(waiting)}</div>
+        </>)}
+      </>}
     </div>
   </article>
 }

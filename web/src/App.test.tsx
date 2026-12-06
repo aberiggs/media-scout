@@ -967,11 +967,31 @@ it('keeps search available in dry-run and distinguishes a saved refresh from a l
   await screen.findByText(/Items to watch/)
   assert.ok(screen.getByRole('complementary', { name: 'Automation guidance' }))
   assert.ok(screen.getByText('Arr checks are explicit'))
-  assert.equal(screen.queryByRole('button', { name: 'Search this item' }), null)
+  assert.ok(screen.getByRole('button', { name: 'Search for Example season 1 episode 1 now' }))
   fireEvent.click(screen.getByRole('button', { name: 'Reload saved data' }))
   assert.equal(calls.some(c => c.url.endsWith('/poll')), false)
   fireEvent.click(screen.getByRole('button', { name: 'Check Arr now' }))
   await waitFor(() => assert.equal(calls.filter(c => c.url.endsWith('/poll')).length, 1))
+})
+
+it('starts a manual search from a waiting automation item and opens its detail', async () => {
+  const { AutomationPage } = await import('./Activity')
+  const opened: string[] = []
+  const calls: Array<{ url: string; method?: string }> = []
+  globalThis.fetch = async (input, init) => {
+    const url = String(input); calls.push({ url, method: init?.method })
+    if (url === '/api/v2/automation') return Response.json({ enabled: true, dryRun: true, running: false, providers: [], airingOffsets: [],
+      items: [{ targetId: 'aaaaaaaaaaaaaaaaaaaaaaaa', titleId: 'movie', title: 'Movie', kind: 'movie', status: 'waiting-for-radarr', eligible: false }] })
+    if (url === '/api/v2/automation/targets/aaaaaaaaaaaaaaaaaaaaaaaa/search') return Response.json({ searchId: 's1', status: 'queued' }, { status: 202 })
+    return Response.json({ items: [] })
+  }
+  render(<AutomationPage settings={defaults} onOpenSearch={id => { opened.push(id) }}/>)
+  await screen.findByText('Waiting for air date or release')
+  fireEvent.click(screen.getByRole('button', { name: /Show 1 title · 1 item/ }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Movie' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Search for Movie now' }))
+  await waitFor(() => assert.deepEqual(opened, ['s1']))
+  assert.deepEqual(calls.filter(call => call.method === 'POST').map(call => call.url), ['/api/v2/automation/targets/aaaaaaaaaaaaaaaaaaaaaaaa/search'])
 })
 
 it('groups observations by title and saves or resets Sonarr airing policy without polling', async () => {
@@ -1005,12 +1025,17 @@ it('groups observations by title and saves or resets Sonarr airing policy withou
   render(<AutomationPage settings={defaults}/>)
   await screen.findByText('Items to watch')
   assert.ok(screen.getByText(/Airing delay: 60 min/))
+  assert.ok(await screen.findByText('Waiting for air date or release'))
+  fireEvent.click(screen.getByRole('button', { name: /Show 2 titles · 2 items/ }))
   const groups = [...document.querySelectorAll('.automation-group')]
   assert.equal(screen.queryAllByRole('spinbutton').length, 0)
   assert.equal(screen.getByRole('button', { name: 'Options for Undated' }).textContent, '', 'options should be icon-only')
   assert.equal(groups.length, 4)
   assert.match(groups[0]!.textContent!, /Shared title/)
   assert.match(groups[0]!.textContent!, /Season 1 · Episode 1/)
+  assert.equal(screen.queryByRole('heading', { name: 'Season 1 · Episode 2' }), null, 'future episodes are hidden until requested')
+  fireEvent.click(within(groups[0] as HTMLElement).getByRole('button', { name: /Show 1 waiting for air date or release/ }))
+  assert.ok(screen.getByRole('heading', { name: 'Season 1 · Episode 2' }))
   assert.ok(screen.getByText('2 episodes'))
   assert.ok(screen.getByText('1 episode'))
   assert.equal(screen.queryByText(/Provider air date|Scout eligibility|Airing offset|Hours early/i), null)
@@ -1043,7 +1068,7 @@ it('groups observations by title and saves or resets Sonarr airing policy withou
   undatedReady = true
   fireEvent.click(screen.getByRole('button', { name: 'Reload saved data' }))
   await waitFor(() => assert.equal(document.querySelector('.automation-group .watch-title')?.textContent, 'Undated'))
-  assert.equal(undatedDisclosure.getAttribute('aria-expanded'), 'false', 'a manual choice survives a refresh that reorders the groups')
+  assert.equal(screen.getByRole('button', { name: 'Undated' }).getAttribute('aria-expanded'), 'true', 'a newly actionable group is visible')
   const showButton = screen.getByRole('button', { name: 'Options for Shared title' })
   fireEvent.click(showButton)
   dialog = screen.getByRole('dialog', { name: 'Configure show' })

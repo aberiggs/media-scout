@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { afterEach, it } from 'node:test'
 import { JSDOM } from 'jsdom'
+import { StrictMode } from 'react'
 import { defaults } from './types'
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' })
@@ -987,7 +988,7 @@ it('starts a manual search from a waiting automation item and opens its detail',
     if (url === '/api/v2/automation/targets/aaaaaaaaaaaaaaaaaaaaaaaa/search') return pendingSearch
     return Response.json({ items: [] })
   }
-  render(<AutomationPage settings={defaults} onOpenSearch={id => { opened.push(id) }}/>)
+  render(<StrictMode><AutomationPage settings={defaults} onOpenSearch={id => { opened.push(id) }}/></StrictMode>)
   await screen.findByText('Waiting for air date or release')
   assert.equal(screen.queryByRole('button', { name: 'Movie' }), null, 'the waiting group stays hidden until requested')
   fireEvent.click(screen.getByRole('button', { name: /Show 1 title · 1 item/ }))

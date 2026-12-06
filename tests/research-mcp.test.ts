@@ -56,6 +56,17 @@ describe('research MCP endpoint safety', () => {
       expect(JSON.stringify(renamed)).not.toContain('old-secret');
     } finally { store.close(); }
   });
+  it('clears the cached tools when a disabled connection changes', async () => {
+    const store = openSearchStore(':memory:');
+    try {
+      const saved = await saveResearchServer(store, undefined, { name: 'One', url: 'http://one.test/mcp', enabled: false });
+      const rows = store.getSetting('research-mcp-servers-v1') as Array<Record<string, unknown>>;
+      store.setSetting('research-mcp-servers-v1', rows.map(row => ({ ...row, discoveredTools: [{ name: 'old', description: '' }] })));
+      const changed = await saveResearchServer(store, saved.id, { name: 'One', url: 'http://two.test/mcp', enabled: false });
+      expect(changed.toolNames).toEqual([]);
+      expect((store.getSetting('research-mcp-servers-v1') as Array<Record<string, unknown>>)[0]).not.toHaveProperty('discoveredTools');
+    } finally { store.close(); }
+  });
   it('keeps enabled servers connected even when their cached tool list is empty', () => {
     const store = openSearchStore(':memory:');
     store.setSetting('research-mcp-servers-v1', [

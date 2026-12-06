@@ -96,7 +96,7 @@ export function AutomationPage({ settings, onOpenSearch }: { settings: Settings;
   const [selected, setSelected] = useState<{ id: string; title: string; saved: number; items: AutomationItem[] } | null>(null)
   const opener = useRef<HTMLButtonElement | null>(null), watchHeading = useRef<HTMLHeadingElement | null>(null), mounted = useRef(true)
   useEffect(() => { if (!selected && opener.current) { (opener.current.isConnected ? opener.current : watchHeading.current)?.focus(); opener.current = null } }, [selected])
-  useEffect(() => () => { mounted.current = false }, [])
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
   const viewVersion = useRef(0)
   async function refresh() {
     const version = ++viewVersion.current

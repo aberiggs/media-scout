@@ -122,6 +122,8 @@ describe('search-first HTTP contract', () => {
     hasFile = true;
     await runtime.poll();
     expect((await app.inject({ method: 'POST', url: `/api/v2/automation/targets/${item.targetId}/search` })).statusCode).toBe(404);
+    hasFile = false;
+    await runtime.poll();
     const changed = runtime.getSettings();
     runtime.saveSettings({ ...changed, integrations: { ...changed.integrations, radarr: { ...changed.integrations.radarr, url: 'http://changed.test' } } });
     expect((await app.inject({ method: 'POST', url: `/api/v2/automation/targets/${item.targetId}/search` })).statusCode).toBe(404);

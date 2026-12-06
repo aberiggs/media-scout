@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { isRegularExecuteTool, type Tool } from '@openrouter/agent';
-import { createMCPTools, MCPError, type MCPToolsHandle } from '@openrouter/agent/mcp';
+import { createMCPTools, MCPError, rehydrateMCPTools, type MCPToolsHandle, type SerializedMCPServer } from '@openrouter/agent/mcp';
 import { Agent } from 'undici';
 import type { SearchStore } from './store';
 
@@ -138,7 +138,7 @@ export async function saveResearchServer(store: SearchStore, id: string | undefi
       throw new Error('research-settings-changed');
     // A job may have refreshed the display cache while this save was connecting.
     // Keep that cache for a non-connecting edit; a reconnect keeps its new discovery.
-    if (!needsConnect) row.discoveredTools = current.discoveredTools;
+    if (!needsConnect && unchangedConnection) row.discoveredTools = current.discoveredTools;
   } else if (latest.length >= 12) throw new Error('server-limit');
   store.setSetting(settingKey, latest.filter(existing => existing.id !== id).concat(row));
   return publicRecord(row);
@@ -222,7 +222,7 @@ async function waitForResearchSetup<T>(operation: Promise<T>, signal: AbortSigna
   } finally { signal.removeEventListener('abort', onAbort); }
 }
 
-async function openResearchMcp(server: StoredServer, includeTools: string[], parent?: AbortSignal, deadlineMs = connectTimeoutMs) {
+async function openResearchMcp(server: StoredServer, includeTools: string[], parent?: AbortSignal, deadlineMs = connectTimeoutMs, snapshot?: SerializedMCPServer) {
   const timeout = new AbortController();
   const signal = parent ? AbortSignal.any([parent, timeout.signal]) : timeout.signal;
   const timer = setTimeout(() => timeout.abort(), deadlineMs);
@@ -260,10 +260,16 @@ async function openResearchMcp(server: StoredServer, includeTools: string[], par
       else callback(Object.assign(new Error('No matching endpoint address'), { code: 'ENOTFOUND' }), '');
     } } });
     const ownedDispatcher = dispatcher;
-    const setup = createMCPTools({
-      url: server.url, transport: 'streamableHttp', auth, fetch: restrictedFetch, signal, includeTools,
-      toolNamePrefix: toolPrefix(server), resources: false, emitProgress: false, autoRefreshOnListChanged: false,
-    });
+    const setup = snapshot
+      ? rehydrateMCPTools({
+          snapshot, auth, fetch: restrictedFetch, signal, includeTools,
+          toolNamePrefix: toolPrefix(server), resources: false, emitProgress: false,
+          autoRefreshOnListChanged: false, reconnectOnExpiry: false,
+        })
+      : createMCPTools({
+          url: server.url, transport: 'streamableHttp', auth, fetch: restrictedFetch, signal, includeTools,
+          toolNamePrefix: toolPrefix(server), resources: false, emitProgress: false, autoRefreshOnListChanged: false,
+        });
     // Aborting a discovery SSE stream doesn't necessarily settle the SDK's
     // negotiation probe. Stop waiting independently and dispose any late handle.
     const handle = await waitForResearchSetup(setup, signal, late => late.close());
@@ -304,11 +310,18 @@ async function openResearchMcpForJob(server: StoredServer, signal: AbortSignal, 
   // List definitions before constructing wrappers so an oversized or malformed
   // listing is rejected before any schema conversion or executable tool exists.
   const scan = await openResearchMcp(server, [], signal, timeLeft());
+  let listed: SerializedMCPServer;
   let validated: ReturnType<typeof validatedDefinitions>;
-  try { validated = validatedDefinitions(server, (await scan.serialize()).tools, secrets); }
-  finally { await scan.close(); }
+  try {
+    listed = await scan.serialize();
+    validated = validatedDefinitions(server, listed.tools, secrets);
+  } finally { await scan.close(); }
   if (!validated.snapshot.length) return { handle: null, snapshot: validated.snapshot, duplicates: validated.duplicates };
-  const handle = await openResearchMcp(server, validated.valid.map(tool => tool.name), signal, timeLeft());
+  // Replay the exact validated definitions instead of re-listing. A second
+  // listing could change a description or schema after the checks passed.
+  const allowed = new Set(validated.valid.map(tool => tool.name));
+  const snapshot = { ...listed, tools: listed.tools.filter(tool => allowed.has(tool.name)) };
+  const handle = await openResearchMcp(server, validated.valid.map(tool => tool.name), signal, timeLeft(), snapshot);
   return { handle, snapshot: validated.snapshot, duplicates: validated.duplicates };
 }
 

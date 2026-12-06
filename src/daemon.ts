@@ -231,7 +231,7 @@ export async function buildApp(stack: Stack, options: { webRoot?: string } = {})
     } catch (error) {
       if (error instanceof z.ZodError) return reply.code(400).send({ code: 'invalid-target', error: 'The automation item identifier is invalid.' });
       const errors: Record<string, string> = {
-        'automation-target-not-found': 'This item is no longer in the saved Arr observations. Check Arr now and try again.',
+        'automation-target-not-found': 'This item is no longer in the saved watch list. Check Arr now and try again.',
         'automation-prompt-unavailable': 'Scout could not build the automation prompt for this item. Check Arr now and try again.',
         'daemon-mcp-unavailable': 'The search service is not ready yet. Try again shortly.',
         'runtime-closed': 'Media Scout is stopping. Try again after it restarts.',

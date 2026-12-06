@@ -85,9 +85,10 @@ describe('search-first HTTP contract', () => {
 
   it('starts a manual search from a waiting automation movie with the automation prompt style', async () => {
     const now = Date.parse('2026-11-24T12:00:00Z');
+    let hasFile = false;
     const { app, runtime } = await fixture({
       radarr: {
-        getMovies: async () => [{ id: 8, tmdbId: 80, title: 'Movie 8', titleSlug: 'movie-8', year: 2026, monitored: true, hasFile: false, isAvailable: false, sizeOnDisk: null }],
+        getMovies: async () => [{ id: 8, tmdbId: 80, title: 'Movie 8', titleSlug: 'movie-8', year: 2026, monitored: true, hasFile, isAvailable: false, sizeOnDisk: null }],
         getQueue: async () => [],
       },
     }, () => now);
@@ -112,8 +113,18 @@ describe('search-first HTTP contract', () => {
     expect(search?.prompt).not.toContain('private-model');
     expect(runtime.activity().items[0]).toMatchObject({ source: 'manual', kind: 'movie' });
     expect(runtime.automationStatus().items[0]).toMatchObject({ status: 'waiting-for-radarr', eligible: false });
+    const observed = runtime.store.getObservation('radarr')?.payload as { targets: Array<{ key: string }> } | undefined;
+    expect(runtime.store.getAutomationAttempt(observed!.targets[0]!.key)).toBeNull();
+    expect((await app.inject({ method: 'POST', url: `/api/v2/automation/targets/${item.targetId}/search`, headers: { origin: 'https://remote.example' } })).statusCode).toBe(403);
     expect((await app.inject({ method: 'POST', url: '/api/v2/automation/targets/aaaaaaaaaaaaaaaaaaaaaaaa/search' })).statusCode).toBe(404);
     expect((await app.inject({ method: 'POST', url: '/api/v2/automation/targets/bad/search' })).statusCode).toBe(400);
+
+    hasFile = true;
+    await runtime.poll();
+    expect((await app.inject({ method: 'POST', url: `/api/v2/automation/targets/${item.targetId}/search` })).statusCode).toBe(404);
+    const changed = runtime.getSettings();
+    runtime.saveSettings({ ...changed, integrations: { ...changed.integrations, radarr: { ...changed.integrations.radarr, url: 'http://changed.test' } } });
+    expect((await app.inject({ method: 'POST', url: `/api/v2/automation/targets/${item.targetId}/search` })).statusCode).toBe(404);
   });
 
   it('delays every Sonarr episode and composes with a per-show early offset', async () => {

@@ -580,7 +580,7 @@ export class SearchRuntime {
         ? !payload.targets.some(target => target.sourceFingerprint !== source) : payload.sourceFingerprint === source;
       if (!sourceMatches) continue;
       const target = payload.targets.find(item => this.targetId(item) === targetId);
-      if (target) return target;
+      if (target && !target.hasFile && target.monitored) return target;
     }
     return null;
   }

@@ -62,6 +62,9 @@ function toolPrefix(server: Pick<StoredServer, 'id'|'name'|'modelPrefix'>): stri
   const readable = server.name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 8) || 'server';
   return `research_${readable}_${server.id.replaceAll('-', '').slice(0, 12)}_`;
 }
+const connectionIdentity = (row: StoredServer) => ({
+  name: row.name, url: row.url, enabled: row.enabled, credential: row.credential, modelPrefix: row.modelPrefix,
+});
 function publicRecord(row: StoredServer): ResearchMcpServer {
   const definitions = row.discoveredTools ?? [];
   const toolNames = definitions.filter(tool => tool.name.length + toolPrefix(row).length <= 64)
@@ -84,7 +87,6 @@ export function reconcileResearchServerTools(
   server: { id: string; url: string; modelPrefix?: string; credential?: Credential },
   tools: DiscoveredTool[],
 ): void {
-  if (!tools.length) return;
   const all = records(store);
   const current = all.find(row => row.id === server.id);
   if (!current || current.url !== server.url || current.modelPrefix !== server.modelPrefix || !sameCredential(current.credential, server.credential)) return;
@@ -132,7 +134,11 @@ export async function saveResearchServer(store: SearchStore, id: string | undefi
   const latest = records(store);
   if (prior) {
     const current = latest.find(existing => existing.id === id);
-    if (!current || stableJson(current) !== stableJson(prior)) throw new Error('research-settings-changed');
+    if (!current || stableJson(connectionIdentity(current)) !== stableJson(connectionIdentity(prior)))
+      throw new Error('research-settings-changed');
+    // A job may have refreshed the display cache while this save was connecting.
+    // Keep that cache for a non-connecting edit; a reconnect keeps its new discovery.
+    if (!needsConnect) row.discoveredTools = current.discoveredTools;
   } else if (latest.length >= 12) throw new Error('server-limit');
   store.setSetting(settingKey, latest.filter(existing => existing.id !== id).concat(row));
   return publicRecord(row);
@@ -216,7 +222,7 @@ async function waitForResearchSetup<T>(operation: Promise<T>, signal: AbortSigna
   } finally { signal.removeEventListener('abort', onAbort); }
 }
 
-async function openResearchMcp(server: StoredServer, includeTools: string[] | undefined, parent?: AbortSignal, deadlineMs = connectTimeoutMs) {
+async function openResearchMcp(server: StoredServer, includeTools: string[], parent?: AbortSignal, deadlineMs = connectTimeoutMs) {
   const timeout = new AbortController();
   const signal = parent ? AbortSignal.any([parent, timeout.signal]) : timeout.signal;
   const timer = setTimeout(() => timeout.abort(), deadlineMs);
@@ -283,7 +289,9 @@ async function discoverDefinitions(row: StoredServer): Promise<DiscoveredTool[]>
 }
 
 export function enabledResearchServerConfigs(store: SearchStore) {
-  return records(store).filter(row => row.enabled && row.discoveredTools?.length);
+  // The cached tool list is display-only. Keep contacting an enabled server even
+  // when it previously returned no tools so it can recover without a reconnect.
+  return records(store).filter(row => row.enabled);
 }
 
 async function openResearchMcpForJob(server: StoredServer, signal: AbortSignal, secrets: readonly string[], budgetMs: number) {
@@ -293,22 +301,15 @@ async function openResearchMcpForJob(server: StoredServer, signal: AbortSignal, 
     if (remaining <= 0) throw new Error('research-timeout');
     return remaining;
   };
-  try {
-    // Choose the server's current tools at job start; the saved list is only a
-    // Settings cache and must not gate tools the operator already trusted.
-    return await openResearchMcp(server, undefined, signal, timeLeft());
-  } catch (error) {
-    if (!(error instanceof Error) || error.message !== 'research-duplicate-tools') throw error;
-  }
-  // The SDK rejects duplicate executable tools before returning a handle. On
-  // this malformed-server path only, list without wrappers and retry with
-  // unambiguous names; the executable handle's own definitions are checked again.
+  // List definitions before constructing wrappers so an oversized or malformed
+  // listing is rejected before any schema conversion or executable tool exists.
   const scan = await openResearchMcp(server, [], signal, timeLeft());
-  let unique: string[];
-  try { unique = validDefinitions(server, (await scan.serialize()).tools, secrets).map(tool => tool.name); }
+  let validated: ReturnType<typeof validatedDefinitions>;
+  try { validated = validatedDefinitions(server, (await scan.serialize()).tools, secrets); }
   finally { await scan.close(); }
-  if (!unique.length) throw new Error('research-no-usable-tools');
-  return openResearchMcp(server, unique, signal, timeLeft());
+  if (!validated.snapshot.length) return { handle: null, snapshot: validated.snapshot, duplicates: validated.duplicates };
+  const handle = await openResearchMcp(server, validated.valid.map(tool => tool.name), signal, timeLeft());
+  return { handle, snapshot: validated.snapshot, duplicates: validated.duplicates };
 }
 
 class ResearchInvocationTimeout extends Error {}
@@ -358,20 +359,22 @@ export async function connectResearchTools(
         warn?.(`Research MCP ${label} was skipped because of the time remaining in the job.`);
         return [];
       }
-      const handle = await openResearchMcpForJob(server, signal, secrets, budgetMs);
-      handles.push(handle);
-      const { tools: definitions } = await handle.serialize();
-      const { valid, snapshot, duplicates } = validatedDefinitions(server, definitions, secrets);
-      if (!snapshot.length) {
-        warn?.(`Research MCP ${label} exposed no supported tools. The search can continue without it.`);
-        return [];
-      }
+      const { handle, snapshot, duplicates } = await openResearchMcpForJob(server, signal, secrets, budgetMs);
+      if (handle) handles.push(handle);
       if (duplicates.length) warn?.(`Some tools from ${label} were skipped because their names conflict. The search can continue without them.`);
       if (store) {
         try { reconcileResearchServerTools(store, server, snapshot); }
         catch { /* The saved tool list is display-only; a cache write must not fail the search. */ }
       }
-      const names = new Set(valid.map(definition => `${toolPrefix(server)}${definition.name}`));
+      if (!snapshot.length) {
+        warn?.(`Research MCP ${label} exposed no supported tools. The search can continue without it.`);
+        return [];
+      }
+      if (!handle) {
+        warn?.(`Research MCP ${label} connection failed. The search can continue without it.`);
+        return [];
+      }
+      const names = new Set(snapshot.map(definition => `${toolPrefix(server)}${definition.name}`));
       const tools: Array<{ name: string; tool: Tool }> = [];
       for (const wrapped of handle.tools) {
         if (!isRegularExecuteTool(wrapped) || !names.has(wrapped.function.name)) continue;
@@ -400,7 +403,6 @@ export async function connectResearchTools(
     } catch (error) {
       const detail = error instanceof Error && error.message === 'research-timeout' ? 'connection timed out'
         : error instanceof Error && error.message === 'research-tool-limit' ? 'exposes too many tools to use safely'
-        : error instanceof Error && error.message === 'research-no-usable-tools' ? 'exposed no supported tools'
         : 'connection failed';
       if (!signal.aborted) warn?.(`Research MCP ${label} ${detail}. The search can continue without it.`);
       return [];

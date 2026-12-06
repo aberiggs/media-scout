@@ -978,11 +978,37 @@ it('starts a manual search from a waiting automation item and opens its detail',
   const { AutomationPage } = await import('./Activity')
   const opened: string[] = []
   const calls: Array<{ url: string; method?: string }> = []
+  let resolveSearch!: (response: Response) => void
+  const pendingSearch = new Promise<Response>(resolve => { resolveSearch = resolve })
   globalThis.fetch = async (input, init) => {
     const url = String(input); calls.push({ url, method: init?.method })
     if (url === '/api/v2/automation') return Response.json({ enabled: true, dryRun: true, running: false, providers: [], airingOffsets: [],
       items: [{ targetId: 'aaaaaaaaaaaaaaaaaaaaaaaa', titleId: 'movie', title: 'Movie', kind: 'movie', status: 'waiting-for-radarr', eligible: false }] })
-    if (url === '/api/v2/automation/targets/aaaaaaaaaaaaaaaaaaaaaaaa/search') return Response.json({ searchId: 's1', status: 'queued' }, { status: 202 })
+    if (url === '/api/v2/automation/targets/aaaaaaaaaaaaaaaaaaaaaaaa/search') return pendingSearch
+    return Response.json({ items: [] })
+  }
+  render(<AutomationPage settings={defaults} onOpenSearch={id => { opened.push(id) }}/>)
+  await screen.findByText('Waiting for air date or release')
+  assert.equal(screen.queryByRole('button', { name: 'Movie' }), null, 'the waiting group stays hidden until requested')
+  fireEvent.click(screen.getByRole('button', { name: /Show 1 title · 1 item/ }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Movie' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Search for Movie now' }))
+  await waitFor(() => assert.ok((screen.getByRole('button', { name: 'Search for Movie now' }) as HTMLButtonElement).disabled))
+  resolveSearch(Response.json({ searchId: 's1', status: 'queued' }, { status: 202 }))
+  await waitFor(() => assert.deepEqual(opened, ['s1']))
+  assert.deepEqual(calls.filter(call => call.method === 'POST').map(call => call.url), ['/api/v2/automation/targets/aaaaaaaaaaaaaaaaaaaaaaaa/search'])
+})
+
+it('does not pull the operator back after leaving Automation while a manual search starts', async () => {
+  const { AutomationPage } = await import('./Activity')
+  const opened: string[] = []
+  let resolveSearch!: (response: Response) => void
+  const pendingSearch = new Promise<Response>(resolve => { resolveSearch = resolve })
+  globalThis.fetch = async input => {
+    const url = String(input)
+    if (url === '/api/v2/automation') return Response.json({ enabled: true, dryRun: true, running: false, providers: [], airingOffsets: [],
+      items: [{ targetId: 'aaaaaaaaaaaaaaaaaaaaaaaa', titleId: 'movie', title: 'Movie', kind: 'movie', status: 'waiting-for-radarr', eligible: false }] })
+    if (url === '/api/v2/automation/targets/aaaaaaaaaaaaaaaaaaaaaaaa/search') return pendingSearch
     return Response.json({ items: [] })
   }
   render(<AutomationPage settings={defaults} onOpenSearch={id => { opened.push(id) }}/>)
@@ -990,8 +1016,10 @@ it('starts a manual search from a waiting automation item and opens its detail',
   fireEvent.click(screen.getByRole('button', { name: /Show 1 title · 1 item/ }))
   fireEvent.click(await screen.findByRole('button', { name: 'Movie' }))
   fireEvent.click(await screen.findByRole('button', { name: 'Search for Movie now' }))
-  await waitFor(() => assert.deepEqual(opened, ['s1']))
-  assert.deepEqual(calls.filter(call => call.method === 'POST').map(call => call.url), ['/api/v2/automation/targets/aaaaaaaaaaaaaaaaaaaaaaaa/search'])
+  cleanup()
+  resolveSearch(Response.json({ searchId: 's1', status: 'queued' }, { status: 202 }))
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.deepEqual(opened, [])
 })
 
 it('groups observations by title and saves or resets Sonarr airing policy without polling', async () => {

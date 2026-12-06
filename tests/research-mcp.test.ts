@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { assertResearchEndpointSafe, canonicalEndpoint, safeHeaderName } from '../src/search/research-mcp';
+import { assertResearchEndpointSafe, canonicalEndpoint, enabledResearchServerConfigs, safeHeaderName } from '../src/search/research-mcp';
 import { deleteResearchServer, listResearchServers, reconcileResearchServerTools, saveResearchServer } from '../src/search/research-mcp';
 import { openSearchStore } from '../src/search/store';
 
@@ -56,6 +56,17 @@ describe('research MCP endpoint safety', () => {
       expect(JSON.stringify(renamed)).not.toContain('old-secret');
     } finally { store.close(); }
   });
+  it('keeps enabled servers connected even when their cached tool list is empty', () => {
+    const store = openSearchStore(':memory:');
+    store.setSetting('research-mcp-servers-v1', [
+      { id: 'empty', name: 'Empty', url: 'http://empty.test/mcp', enabled: true, discoveredTools: [] },
+      { id: 'absent', name: 'Absent', url: 'http://absent.test/mcp', enabled: true },
+      { id: 'disabled', name: 'Disabled', url: 'http://disabled.test/mcp', enabled: false, discoveredTools: [{ name: 'tool', description: '' }] },
+    ]);
+    try {
+      expect(enabledResearchServerConfigs(store).map(server => server.id)).toEqual(['empty', 'absent']);
+    } finally { store.close(); }
+  });
   it('refreshes the saved tool cache only for the same connection identity', () => {
     const store = openSearchStore(':memory:');
     const row = {
@@ -76,6 +87,9 @@ describe('research MCP endpoint safety', () => {
         .toEqual(['research_server_abcdef12_new']);
       expect(listResearchServers(store).find(server => server.id === 'other')?.toolNames)
         .toEqual(['research_server_abcdef12_old']);
+
+      reconcileResearchServerTools(store, { id: 'server', url: row.url, modelPrefix: row.modelPrefix }, []);
+      expect(listResearchServers(store).find(server => server.id === 'server')?.toolNames).toEqual([]);
     } finally { store.close(); }
   });
 });

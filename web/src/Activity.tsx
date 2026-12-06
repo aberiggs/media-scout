@@ -94,8 +94,9 @@ export function AutomationPage({ settings, onOpenSearch }: { settings: Settings;
   const [saving, setSaving] = useState(false), [starting, setStarting] = useState<string | null>(null)
   const [showWaiting, setShowWaiting] = useState(false)
   const [selected, setSelected] = useState<{ id: string; title: string; saved: number; items: AutomationItem[] } | null>(null)
-  const opener = useRef<HTMLButtonElement | null>(null), watchHeading = useRef<HTMLHeadingElement | null>(null)
+  const opener = useRef<HTMLButtonElement | null>(null), watchHeading = useRef<HTMLHeadingElement | null>(null), mounted = useRef(true)
   useEffect(() => { if (!selected && opener.current) { (opener.current.isConnected ? opener.current : watchHeading.current)?.focus(); opener.current = null } }, [selected])
+  useEffect(() => () => { mounted.current = false }, [])
   const viewVersion = useRef(0)
   async function refresh() {
     const version = ++viewVersion.current
@@ -125,10 +126,10 @@ export function AutomationPage({ settings, onOpenSearch }: { settings: Settings;
       const response = await fetch(`/api/v2/automation/targets/${encodeURIComponent(item.targetId)}/search`, { method: 'POST' })
       const body = await response.json().catch(() => ({})) as { searchId?: unknown; error?: unknown }
       if (!response.ok || typeof body.searchId !== 'string') throw new Error(typeof body.error === 'string' ? body.error : 'The manual search could not start. Check Activity before trying again.')
-      onOpenSearch?.(body.searchId)
+      if (mounted.current) onOpenSearch?.(body.searchId)
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : 'The manual search could not start.')
-    } finally { setStarting(null) }
+      if (mounted.current) setError(failure instanceof Error ? failure.message : 'The manual search could not start.')
+    } finally { if (mounted.current) setStarting(null) }
   }
   async function saveOffset(titleId: string, hoursEarly: number) {
     ++viewVersion.current

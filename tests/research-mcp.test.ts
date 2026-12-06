@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { assertResearchEndpointSafe, canonicalEndpoint, enabledResearchServerConfigs, safeHeaderName } from '../src/search/research-mcp';
-import { deleteResearchServer, listResearchServers, saveResearchServer } from '../src/search/research-mcp';
+import { assertResearchEndpointSafe, canonicalEndpoint, safeHeaderName } from '../src/search/research-mcp';
+import { deleteResearchServer, listResearchServers, reconcileResearchServerTools, saveResearchServer } from '../src/search/research-mcp';
 import { openSearchStore } from '../src/search/store';
 
 describe('research MCP endpoint safety', () => {
@@ -56,23 +56,26 @@ describe('research MCP endpoint safety', () => {
       expect(JSON.stringify(renamed)).not.toContain('old-secret');
     } finally { store.close(); }
   });
-  it('does not trust tools that were discovered but not approved under the previous contract', async () => {
+  it('refreshes the saved tool cache only for the same connection identity', () => {
     const store = openSearchStore(':memory:');
-    const url = 'http://127.0.0.1:1234/mcp';
-    const allowed = { name: 'lookup', fingerprint: 'a'.repeat(64) };
-    const discoveredTools = [{ ...allowed, description: '' }, { name: 'unapproved', description: '', fingerprint: 'b'.repeat(64) }];
-    store.setSetting('research-mcp-servers-v1', [
-      { id: 'legacy-partial', name: 'Partial', url, enabled: true, discoveredTools, approvedTools: [allowed] },
-      { id: 'legacy-unapproved', name: 'Unapproved', url, enabled: true, discoveredTools, approvedTools: [] },
-    ]);
+    const row = {
+      id: 'server', name: 'Server', url: 'http://127.0.0.1:1234/mcp', enabled: true,
+      modelPrefix: 'research_server_abcdef12_',
+      discoveredTools: [{ name: 'old', description: 'Old' }],
+    };
+    store.setSetting('research-mcp-servers-v1', [row, { ...row, id: 'other' }]);
     try {
-      expect(enabledResearchServerConfigs(store).map(server => [server.id, server.discoveredTools?.map(tool => tool.name)])).toEqual([
-        ['legacy-partial', ['lookup']],
-      ]);
-      const renamed = await saveResearchServer(store, 'legacy-partial', { name: 'Renamed', url, enabled: true });
-      expect(renamed.toolNames).toEqual([expect.stringMatching(/_lookup$/)]);
-      const stillUntrusted = await saveResearchServer(store, 'legacy-unapproved', { name: 'Also Renamed', url, enabled: true });
-      expect(stillUntrusted.toolNames).toEqual([]);
+      reconcileResearchServerTools(store, { id: 'server', url: row.url, modelPrefix: row.modelPrefix },
+        [{ name: 'new', description: 'New' }]);
+      expect(listResearchServers(store).find(server => server.id === 'server')?.toolNames)
+        .toEqual(['research_server_abcdef12_new']);
+
+      reconcileResearchServerTools(store, { id: 'server', url: 'http://changed.test/mcp', modelPrefix: row.modelPrefix },
+        [{ name: 'wrong', description: 'Wrong' }]);
+      expect(listResearchServers(store).find(server => server.id === 'server')?.toolNames)
+        .toEqual(['research_server_abcdef12_new']);
+      expect(listResearchServers(store).find(server => server.id === 'other')?.toolNames)
+        .toEqual(['research_server_abcdef12_old']);
     } finally { store.close(); }
   });
 });

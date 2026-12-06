@@ -1402,7 +1402,7 @@ export class SearchRuntime {
         mcpUrl: this.internalMcpUrl, capability: capability.token, signal: controller.signal,
         research: {
           servers: enabledResearchServerConfigs(this.store), privateValues: [...privateValues, capability.token],
-          remainingJobMs: () => deadline - this.clock(),
+          remainingJobMs: () => deadline - this.clock(), store: this.store,
         },
         maxSteps: settings.search.maxDecisions, requestTimeoutMs: 10 * 60_000,
         onModelTurn: turn => { modelTurns = turn; },

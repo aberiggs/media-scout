@@ -2,6 +2,7 @@ import { callModel, stepCountIs, tool } from '@openrouter/agent';
 import { Client, SdkError, SdkErrorCode, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { finalizeReleaseSetInputSchema, type FinalizationLedger, type ReleaseSet, finalizeReleaseSet } from './agent-contracts';
 import { connectResearchTools } from './research-mcp';
+import type { SearchStore } from './store';
 import { PROWLARR_INDEXERS_TIMEOUT_MS, PROWLARR_SEARCH_TIMEOUT_MS, prowlarrIndexerTool, prowlarrSearchTool, prowlarrSearchResultSchema, type ProwlarrCandidateSnapshot } from './prowlarr-tools';
 
 const CONNECT_TIMEOUT_MS = 15_000;
@@ -29,6 +30,7 @@ export interface AgentSearchOptions {
     servers: Parameters<typeof connectResearchTools>[0];
     privateValues: readonly string[];
     remainingJobMs: () => number;
+    store?: SearchStore;
   };
   signal: AbortSignal;
   maxSteps: number;
@@ -156,8 +158,8 @@ export async function runAgentSearch(options: AgentSearchOptions): Promise<Relea
         execute: (args, context) => invoke(prowlarrSearchTool.name, args, context?.signal, SEARCH_TIMEOUT_MS) }),
     ];
     if (options.research?.servers.length) {
-      const { servers, privateValues, remainingJobMs } = options.research;
-      external = await connectResearchTools(servers, controller.signal, privateValues, remainingJobMs, options.onResearchWarning);
+      const { servers, privateValues, remainingJobMs, store } = options.research;
+      external = await connectResearchTools(servers, controller.signal, privateValues, remainingJobMs, options.onResearchWarning, store);
     }
     const finalizer = tool({
       name: 'finalize_release_set',

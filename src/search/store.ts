@@ -439,11 +439,16 @@ export class SearchStore {
     const context=parse<Record<string,unknown>>(row.context_json);
     this.db.prepare('UPDATE search_work SET context_json=? WHERE search_id=?').run(json({...context,retryReconciled:true}),id);
   }
-  private automationSearchRetryable(searchId:string,status:string):boolean {
-    if(['no-match','failed','interrupted','budget-exhausted'].includes(status))return true;
-    if(status!=='matched')return false;
+  private automationSearchDisposition(searchId:string,status:string):'retryable'|'non-retryable'|'pending' {
+    if(['no-match','failed','interrupted','budget-exhausted'].includes(status))return 'retryable';
+    if(status!=='matched')return 'non-retryable';
     const execution=this.executionsForSearch(searchId).at(-1);
-    return execution?.outcome==='rejected'||(execution?.receipt as {retryable?:unknown}|null|undefined)?.retryable===true;
+    if(!execution) {
+      const deferred=this.db.prepare("SELECT 1 FROM search_events WHERE search_id=? AND json_extract(event_json,'$.type')='submission' AND json_extract(event_json,'$.data.outcome')='deferred' LIMIT 1").get(searchId);
+      return deferred?'retryable':'pending';
+    }
+    if(execution.outcome==='running')return 'pending';
+    return execution.outcome==='rejected'||(execution.receipt as {retryable?:unknown}|null|undefined)?.retryable===true?'retryable':'non-retryable';
   }
   reconcileAutomationRetries(now:number):number {
     return this.db.transaction(()=>{
@@ -452,15 +457,17 @@ export class SearchStore {
       for(const row of rows) {
         const context=parse<{targetKeys?:unknown;priorFailures?:unknown;retryBackoffMinMs?:unknown;retryBackoffMaxMs?:unknown}>(row.context_json);
         const targetKeys=Array.isArray(context.targetKeys)?context.targetKeys.filter((key):key is string=>typeof key==='string'):[];
-        if(targetKeys.length&&this.automationSearchRetryable(row.search_id,row.status)) {
+        const disposition=this.automationSearchDisposition(row.search_id,row.status);
+        if(disposition==='pending')continue;
+        if(disposition==='retryable'&&targetKeys.length) {
           const priorFailures=context.priorFailures&&typeof context.priorFailures==='object'?context.priorFailures as Record<string,unknown>:{};
           const minMs=typeof context.retryBackoffMinMs==='number'?context.retryBackoffMinMs:defaultSettings.monitoring.failureBackoffMinMinutes*60_000;
           const maxMs=typeof context.retryBackoffMaxMs==='number'?context.retryBackoffMaxMs:defaultSettings.monitoring.failureBackoffMaxMinutes*60_000;
           for(const target of targetKeys) {
             const attempt=this.getAutomationAttempt(target), prior=Number(priorFailures[target]??0);
-            if(!attempt||attempt.failCount!==prior)continue;
+            if(!attempt||attempt.physicalKey!==row.search_id||attempt.failCount!==prior)continue;
             const failCount=prior+1, minutes=retryBackoffMinutes(failCount,minMs/60_000,maxMs/60_000);
-            this.setAutomationAttempt(target,{...attempt,failCount,deadline:now+minutes*60_000,graceUntil:0});
+            this.setAutomationAttempt(target,{...attempt,failCount,deadline:now+minutes*60_000,graceUntil:0,physicalKey:row.search_id});
             changed++;
           }
         }

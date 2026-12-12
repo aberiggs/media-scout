@@ -45,16 +45,31 @@ describe('search store persistence and ownership', () => {
     expect(store.getAutomationAttempt(target)).toMatchObject({ failCount: 2, deadline: 201 + 60 * 60_000 });
     store.close();
   });
-  it('reconciles a terminal automation outcome once after a restart', () => {
-    const store = openSearchStore(':memory:');
+  it('reconciles a claimed terminal automation outcome once after a restart', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'search-reconcile-')), path = join(directory, 'state.sqlite');
+    let store = openSearchStore(path);
     const createdAt = 100, target = 'sonarr:source:4:40:41';
     store.enqueueSearch({ searchId: 'auto-terminal', prompt: 'scheduled', now: createdAt, source: 'automation', context: { targetKeys: [target], priorFailures: { [target]: 2 }, retryBackoffMinMs: 30 * 60_000, retryBackoffMaxMs: 1440 * 60_000 } });
-    store.setAutomationAttempt(target, { lastAttempt: createdAt, failCount: 2, deadline: createdAt + 30 * 60_000, graceUntil: 0 });
+    expect(store.claimAutomationSearchById('auto-terminal', 'owner', createdAt, 100)).not.toBeNull();
+    store.setAutomationAttempt(target, { lastAttempt: createdAt, failCount: 2, deadline: createdAt + 30 * 60_000, graceUntil: 0, physicalKey: 'auto-terminal' });
     store.finishSearch('auto-terminal', 'no-match', { version: 1, status: 'no-match', counts: { decisions: 0, searches: 0, candidates: 0 } }, createdAt);
+    store.close();
+    store = openSearchStore(path);
     expect(store.reconcileAutomationRetries(1000)).toBe(1);
     expect(store.getAutomationAttempt(target)).toMatchObject({ failCount: 3, deadline: 1000 + 180 * 60_000 });
     expect(store.reconcileAutomationRetries(2000)).toBe(0);
     expect(store.getAutomationAttempt(target)).toMatchObject({ failCount: 3, deadline: 1000 + 180 * 60_000 });
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  it('does not reconcile an unclaimed automation attempt', () => {
+    const store = openSearchStore(':memory:');
+    const createdAt = 100, target = 'sonarr:source:4:40:41';
+    store.enqueueSearch({ searchId: 'auto-unclaimed', prompt: 'scheduled', now: createdAt, source: 'automation', context: { targetKeys: [target], priorFailures: { [target]: 2 }, retryBackoffMinMs: 30 * 60_000, retryBackoffMaxMs: 1440 * 60_000 } });
+    store.setAutomationAttempt(target, { lastAttempt: createdAt, failCount: 2, deadline: createdAt + 30 * 60_000, graceUntil: 0 });
+    store.finishSearch('auto-unclaimed', 'interrupted', { version: 1, status: 'interrupted', counts: { decisions: 0, searches: 0, candidates: 0 } }, createdAt);
+    expect(store.reconcileAutomationRetries(1000)).toBe(0);
+    expect(store.getAutomationAttempt(target)).toMatchObject({ failCount: 2 });
     store.close();
   });
   it('keeps a live lease exclusive until expiration', () => {

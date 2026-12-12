@@ -237,6 +237,7 @@ export class SearchRuntime {
   private internalMcpUrl?: string;
   private closed = false;
   private closing = false;
+  private lastRetryReconcile = 0;
   private closeJob?: Promise<void>;
   private passController?: AbortController;
   private pollJob?: Promise<ArrObservationPass>;
@@ -933,7 +934,10 @@ export class SearchRuntime {
               if (!this.automationAuthorized(automation)) return stoppedReceipt(i,'Automation pass, source, or routing settings changed; remaining releases were not attempted.');
               if (this.clock()>freshUntil) continue;
               provider = 'arr';
-              if (!await scope.queueStillClear()) return stoppedReceipt(i,'Arr queue or source changed; remaining releases were not attempted.');
+              if (!await scope.queueStillClear()) {
+                const cooldown = (this.store.getProviderDeadline(automation.provider) ?? 0) > this.clock() || (this.store.getProviderDeadline('prowlarr') ?? 0) > this.clock();
+                return stoppedReceipt(i, cooldown ? 'Provider cooldown prevents verification; remaining releases were not attempted.' : 'Arr queue or source changed; remaining releases were not attempted.', cooldown);
+              }
               if (this.clock()>freshUntil) continue;
               verifyTiming = scope.verifyTiming;
             } catch (error) {
@@ -1072,18 +1076,18 @@ export class SearchRuntime {
     // does not keep a stale penalty. Absent targets only clear when the current
     // observation is authoritative for their provider and series.
     for (const attempt of this.store.automationAttempts()) {
-      const timing = timingByKey.get(attempt.target);
-      if (timing) {
-        if (!timing.available) this.store.setAutomationAttempt(attempt.target, { ...attempt, failCount: 0, deadline: 0, graceUntil: 0 });
-        continue;
-      }
       const scope = attemptScope(attempt.target);
       if (!scope) continue;
       const observation = snapshot[scope.provider];
       if (!observation.known || !observation.sourceFingerprint) continue;
       if (observation.sourceFingerprint !== scope.sourceFingerprint || scope.sourceFingerprint !== sources[scope.provider]) continue;
+      const timing = timingByKey.get(attempt.target);
+      if (timing) {
+        if (!timing.available) this.store.setAutomationAttempt(attempt.target, { ...attempt, failCount: 0, deadline: 0, graceUntil: 0, physicalKey: null });
+        continue;
+      }
       if (scope.provider === 'sonarr' && observation.diagnostics.unknownSeriesIds?.includes(scope.serviceId)) continue;
-      this.store.setAutomationAttempt(attempt.target, { ...attempt, failCount: 0, deadline: 0, graceUntil: 0 });
+      this.store.setAutomationAttempt(attempt.target, { ...attempt, failCount: 0, deadline: 0, graceUntil: 0, physicalKey: null });
     }
     if (this.store.activeForegroundSearchCount(now) >= settings.search.concurrentSearches || this.store.hasQueuedForeground()) return { observedAt: now, ran: false, reason: 'capacity' };
     if (['prowlarr','model'].some(provider => (this.store.getProviderDeadline(provider) ?? 0) > now)) return { observedAt: now, ran: false, reason: 'provider-cooldown' };
@@ -1141,7 +1145,7 @@ export class SearchRuntime {
     if (!work) {this.store.interruptAutomationSearch(searchId,this.clock());return { observedAt: this.clock(), ran: false, reason: 'claim-unavailable' };}
     this.store.setSetting(`automation-group-last:${selectedGroup![0]}`,now);
     const attemptDeadline = now + settings.monitoring.searchRetryMinutes * 60_000;
-    for (const target of selectedTargets) this.store.setAutomationAttempt(target.key, { lastAttempt: now, failCount: priorFailures.get(target.key)??0, deadline: attemptDeadline, graceUntil: 0 });
+    for (const target of selectedTargets) this.store.setAutomationAttempt(target.key, { lastAttempt: now, failCount: priorFailures.get(target.key)??0, deadline: attemptDeadline, graceUntil: 0, physicalKey: searchId });
     const completion = this.executeWork(work, controller.signal);
     this.queueLabel(searchId, prompt);
     const result = await completion;
@@ -1176,7 +1180,7 @@ export class SearchRuntime {
       const failCount = retryable ? (priorFailures.get(target.key) ?? 0) + 1 : 0;
       const minutes = retryable ? retryBackoffMinutes(failCount, settings) : settings.monitoring.searchRetryMinutes;
       const deadline = retryDeadline(this.clock(), minutes, mediaGrace, retryable);
-      this.store.setAutomationAttempt(target.key, { lastAttempt: now, failCount, deadline, graceUntil: 0 });
+      this.store.setAutomationAttempt(target.key, { lastAttempt: now, failCount, deadline, graceUntil: 0, physicalKey: searchId });
     }
     this.store.markAutomationRetryReconciled(searchId);
     if (!this.store.ownsLease('automation-pass', passOwner, this.clock())) return { observedAt: this.clock(), ran: false, reason: 'lease-lost' };
@@ -1392,10 +1396,11 @@ export class SearchRuntime {
   }
   private maintain(): void {
     for (const [token, capability] of this.prowlarrCapabilities) if (capability.expiresAt <= this.clock()) this.revokeProwlarrMcpCapability(token);
-    this.store.recoverExecutions(this.clock());
-    this.store.recoverExpiredSearchWork(this.clock());
-    this.store.reconcileAutomationRetries(this.clock());
-    this.store.maintain(this.clock());
+    const now = this.clock();
+    this.store.recoverExecutions(now);
+    this.store.recoverExpiredSearchWork(now);
+    if (now - this.lastRetryReconcile >= 30_000) { this.lastRetryReconcile = now; this.store.reconcileAutomationRetries(now); }
+    this.store.maintain(now);
   }
   private dispatching = false;
   private dispatchQueued(): void {

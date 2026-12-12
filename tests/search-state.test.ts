@@ -67,11 +67,22 @@ describe('search store persistence and ownership', () => {
     store.close();
     store = openSearchStore(path);
     expect(store.reconcileAutomationRetries(1000)).toBe(1);
-    expect(store.getAutomationAttempt(target)).toMatchObject({ failCount: 3, deadline: 1000 + 180 * 60_000 });
+    expect(store.getAutomationAttempt(target)).toMatchObject({ failCount: 3, deadline: createdAt + 180 * 60_000 });
     expect(store.reconcileAutomationRetries(2000)).toBe(0);
-    expect(store.getAutomationAttempt(target)).toMatchObject({ failCount: 3, deadline: 1000 + 180 * 60_000 });
+    expect(store.getAutomationAttempt(target)).toMatchObject({ failCount: 3, deadline: createdAt + 180 * 60_000 });
     store.close();
     rmSync(directory, { recursive: true, force: true });
+  });
+  it('does not restart a recovered retry clock after a long outage', () => {
+    const store = openSearchStore(':memory:');
+    const createdAt = 100, target = 'sonarr:source:4:40:41';
+    store.enqueueSearch({ searchId: 'auto-late', prompt: 'scheduled', now: createdAt, source: 'automation', context: { targetKeys: [target], priorFailures: { [target]: 2 }, retryBackoffMinMs: 30 * 60_000, retryBackoffMaxMs: 1440 * 60_000 } });
+    expect(store.claimAutomationSearchById('auto-late', 'owner', createdAt, 100)).not.toBeNull();
+    store.setAutomationAttempt(target, { lastAttempt: createdAt, failCount: 2, deadline: createdAt + 30 * 60_000, graceUntil: 0, physicalKey: 'auto-late' });
+    store.finishSearch('auto-late', 'no-match', { version: 1, status: 'no-match', counts: { decisions: 0, searches: 0, candidates: 0 } }, createdAt);
+    expect(store.reconcileAutomationRetries(createdAt + 200 * 60_000)).toBe(1);
+    expect(store.getAutomationAttempt(target)).toMatchObject({ failCount: 3, deadline: createdAt + 180 * 60_000 });
+    store.close();
   });
   it('uses the automation execution when a newer manual execution exists', () => {
     const store = openSearchStore(':memory:');
@@ -80,12 +91,12 @@ describe('search store persistence and ownership', () => {
     store.claimAutomationSearchById(searchId, 'owner', createdAt, 100);
     store.setAutomationAttempt(target, { lastAttempt: createdAt, failCount: 1, deadline: createdAt + 30 * 60_000, graceUntil: 0, physicalKey: searchId });
     store.finishSearch(searchId, 'matched', { version: 1, status: 'matched', counts: { decisions: 0, searches: 0, candidates: 0 } }, createdAt);
-    store.createExecution({ id: 'auto-exec', key: `automation:${searchId}`, hash: 'hash', searchId, planId: 'plan', version: 2, payload: {}, children: [{ candidateId: 'c', physicalKey: 'p', state: 'prepared' }], owner: 'owner', now: createdAt, leaseUntil: createdAt + 1000 });
+    store.createExecution({ id: 'auto-exec', key: `automation:${searchId}`, hash: 'hash', searchId, planId: 'plan', version: 2, payload: { automationMediaKey: 'sonarr:show' }, children: [{ candidateId: 'c', physicalKey: 'p', state: 'prepared' }], owner: 'owner', now: createdAt, leaseUntil: createdAt + 1000 });
     expect(store.finishExecution('auto-exec', 'owner', createdAt + 1, 'not-attempted', { retryable: true })).toBe(true);
     store.createExecution({ id: 'manual-exec', key: `manual:${searchId}`, hash: 'hash', searchId, planId: 'plan', version: 2, payload: {}, children: [{ candidateId: 'c', physicalKey: 'p2', state: 'prepared' }], owner: 'owner', now: createdAt + 2, leaseUntil: createdAt + 2000 });
     expect(store.finishExecution('manual-exec', 'owner', createdAt + 3, 'submitted', { outcome: 'submitted' })).toBe(true);
     expect(store.reconcileAutomationRetries(1000)).toBe(1);
-    expect(store.getAutomationAttempt(target)).toMatchObject({ failCount: 2, deadline: 1000 + 60 * 60_000 });
+    expect(store.getAutomationAttempt(target)).toMatchObject({ failCount: 2, deadline: createdAt + 1 + 60 * 60_000 });
     store.close();
   });
   it('does not reconcile an unclaimed automation attempt', () => {

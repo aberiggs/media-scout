@@ -434,31 +434,31 @@ export class SearchStore {
     })();
   }
   getAutomationAttempt(target:string):{lastAttempt:number;failCount:number;deadline:number;graceUntil:number;physicalKey:string|null}|null { const r=this.db.prepare('SELECT * FROM automation_attempts WHERE target=?').get(target) as {last_attempt:number;fail_count:number;deadline:number;grace_until:number;physical_key:string|null}|undefined; return r?{lastAttempt:r.last_attempt,failCount:r.fail_count,deadline:r.deadline,graceUntil:r.grace_until,physicalKey:r.physical_key}:null; }
-  automationAttempts():Array<{target:string;lastAttempt:number;failCount:number;deadline:number;graceUntil:number;physicalKey:string|null}> { return (this.db.prepare('SELECT * FROM automation_attempts WHERE fail_count>0').all() as Array<{target:string;last_attempt:number;fail_count:number;deadline:number;grace_until:number;physical_key:string|null}>).map(r=>({target:r.target,lastAttempt:r.last_attempt,failCount:r.fail_count,deadline:r.deadline,graceUntil:r.grace_until,physicalKey:r.physical_key})); }
+  automationAttempts():Array<{target:string;lastAttempt:number;failCount:number;deadline:number;graceUntil:number;physicalKey:string|null}> { return (this.db.prepare('SELECT * FROM automation_attempts WHERE fail_count>0 OR physical_key IS NOT NULL').all() as Array<{target:string;last_attempt:number;fail_count:number;deadline:number;grace_until:number;physical_key:string|null}>).map(r=>({target:r.target,lastAttempt:r.last_attempt,failCount:r.fail_count,deadline:r.deadline,graceUntil:r.grace_until,physicalKey:r.physical_key})); }
   markAutomationRetryReconciled(id:string):void {
     this.db.prepare("UPDATE search_work SET context_json=json_set(context_json,'$.retryReconciled',json('true')) WHERE search_id=?").run(id);
   }
-  private automationSearchDisposition(searchId:string,status:string):'retryable'|'non-retryable'|'pending' {
-    if(['no-match','failed','interrupted','budget-exhausted'].includes(status))return 'retryable';
-    if(status!=='matched')return 'non-retryable';
+  private automationSearchOutcome(searchId:string,status:string,finishedAt:number):{disposition:'retryable'|'non-retryable'|'pending';at:number} {
+    if(['no-match','failed','interrupted','budget-exhausted'].includes(status))return {disposition:'retryable',at:finishedAt};
+    if(status!=='matched')return {disposition:'non-retryable',at:finishedAt};
     const execution=this.executionByKey(`automation:${searchId}`);
-    if(!execution) {
-      const deferred=this.db.prepare("SELECT 1 FROM search_events WHERE search_id=? AND json_extract(event_json,'$.type')='submission' AND json_extract(event_json,'$.data.outcome')='deferred' LIMIT 1").get(searchId);
-      return deferred?'retryable':'pending';
+    if(!execution||execution.searchId!==searchId||!(execution.payload as {automationMediaKey?:unknown}|null)?.automationMediaKey) {
+      const deferred=this.db.prepare("SELECT created_at FROM search_events WHERE search_id=? AND json_extract(event_json,'$.type')='submission' AND json_extract(event_json,'$.data.outcome')='deferred' ORDER BY id DESC LIMIT 1").get(searchId) as {created_at:number}|undefined;
+      return deferred?{disposition:'retryable',at:deferred.created_at}:{disposition:'pending',at:0};
     }
-    if(execution.outcome==='running')return 'pending';
-    return execution.outcome==='rejected'||(execution.receipt as {retryable?:unknown}|null|undefined)?.retryable===true?'retryable':'non-retryable';
+    if(execution.outcome==='running')return {disposition:'pending',at:0};
+    return {disposition:execution.outcome==='rejected'||(execution.receipt as {retryable?:unknown}|null|undefined)?.retryable===true?'retryable':'non-retryable',at:execution.updatedAt};
   }
   reconcileAutomationRetries(now:number):number {
     return this.db.transaction(()=>{
-      const rows=this.db.prepare(`SELECT w.search_id,w.context_json,s.status FROM search_work w JOIN searches s ON s.id=w.search_id WHERE w.source='automation' AND s.status NOT IN ('queued','running') AND s.created_at>? AND COALESCE(json_extract(w.context_json,'$.retryReconciled'),0)!=1`).all(now-30*86_400_000) as Array<{search_id:string;context_json:string;status:string}>;
+      const rows=this.db.prepare(`SELECT w.search_id,w.context_json,s.status,s.created_at,s.finished_at FROM search_work w JOIN searches s ON s.id=w.search_id WHERE w.source='automation' AND s.status NOT IN ('queued','running') AND s.created_at>? AND COALESCE(json_extract(w.context_json,'$.retryReconciled'),0)!=1`).all(now-30*86_400_000) as Array<{search_id:string;context_json:string;status:string;created_at:number;finished_at:number|null}>;
       let changed=0;
       for(const row of rows) {
         const context=parse<{targetKeys?:unknown;priorFailures?:unknown;retryBackoffMinMs?:unknown;retryBackoffMaxMs?:unknown}>(row.context_json);
         const targetKeys=Array.isArray(context.targetKeys)?context.targetKeys.filter((key):key is string=>typeof key==='string'):[];
-        const disposition=this.automationSearchDisposition(row.search_id,row.status);
-        if(disposition==='pending')continue;
-        if(disposition==='retryable'&&targetKeys.length) {
+        const outcome=this.automationSearchOutcome(row.search_id,row.status,row.finished_at??row.created_at);
+        if(outcome.disposition==='pending')continue;
+        if(outcome.disposition==='retryable'&&targetKeys.length) {
           const priorFailures=context.priorFailures&&typeof context.priorFailures==='object'?context.priorFailures as Record<string,unknown>:{};
           const minMs=typeof context.retryBackoffMinMs==='number'?context.retryBackoffMinMs:defaultSettings.monitoring.failureBackoffMinMinutes*60_000;
           const maxMs=typeof context.retryBackoffMaxMs==='number'?context.retryBackoffMaxMs:defaultSettings.monitoring.failureBackoffMaxMinutes*60_000;
@@ -466,7 +466,7 @@ export class SearchStore {
             const attempt=this.getAutomationAttempt(target), prior=Number(priorFailures[target]??0);
             if(!attempt||attempt.physicalKey!==row.search_id||attempt.failCount!==prior)continue;
             const failCount=prior+1, minutes=retryBackoffMinutes(failCount,minMs/60_000,maxMs/60_000);
-            this.setAutomationAttempt(target,{...attempt,failCount,deadline:now+minutes*60_000,graceUntil:0,physicalKey:row.search_id});
+            this.setAutomationAttempt(target,{...attempt,failCount,deadline:outcome.at+minutes*60_000,graceUntil:0,physicalKey:row.search_id});
             changed++;
           }
         }

@@ -803,6 +803,24 @@ describe('search-first HTTP contract', () => {
     await expect(runtime.runAutomation()).resolves.toMatchObject({ ran: false, reason: 'no-actionable-target' });
     expect(runtime.store.getAutomationAttempt(target.key)).toMatchObject({ failCount: 0, deadline: 0 });
   });
+  it('clears a pending zero-count attempt when the target is no longer due', async () => {
+    const now = Date.parse('2026-11-24T12:00:00Z');
+    const { app, runtime } = await fixture({
+      sonarr: {
+        getSeries: async () => [{ id: 4, tvdbId: 40, title: 'Show 4', titleSlug: 'show-4', seriesType: 'standard', monitored: true, seasons: [], alternateTitles: [] }],
+        getEpisodes: async id => [{ id: 41, seriesId: id, seasonNumber: 1, episodeNumber: 1, absoluteEpisodeNumber: 1, title: 'Episode 1', airDate: '2026-11-27', airDateUtc: '2026-11-27T12:00:00Z', finaleType: null, monitored: true, hasFile: false }],
+        getQueue: async () => [],
+      },
+    }, () => now);
+    runtime.saveSettings({ ...runtime.getSettings(), monitoring: { ...runtime.getSettings().monitoring, enabled: true, allowDownloads: true } });
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    await runtime.poll();
+    const payload = runtime.store.getObservation('sonarr')?.payload as { targets: Array<{ key: string }> };
+    const target = payload.targets[0]!;
+    runtime.store.setAutomationAttempt(target.key, { lastAttempt: now, failCount: 0, deadline: now + 30 * 60_000, graceUntil: 0, physicalKey: 'pending-search' });
+    await expect(runtime.runAutomation()).resolves.toMatchObject({ ran: false, reason: 'no-actionable-target' });
+    expect(runtime.store.getAutomationAttempt(target.key)).toMatchObject({ failCount: 0, deadline: 0, physicalKey: null });
+  });
   it('keeps an automation retry streak when the provider observation fails', async () => {
     const now = Date.parse('2026-11-24T12:00:00Z');
     let offline = false;

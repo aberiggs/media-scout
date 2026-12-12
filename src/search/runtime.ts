@@ -14,7 +14,8 @@ import { RESEARCH_INSTRUCTIONS } from './prompt';
 import { openSearchStore, type SearchStore, type SearchRecord } from './store';
 import { enabledResearchServerConfigs } from './research-mcp';
 import { PROWLARR_INDEXERS_TIMEOUT_MS, PROWLARR_SEARCH_TIMEOUT_MS, prowlarrCandidateSnapshotSchema, type ProwlarrSearchInput } from './prowlarr-tools';
-import { defaultSettings, missingSettings, settingsSchema, type Settings } from './settings';
+import { defaultSettings, migrateSettings, missingSettings, retryBackoffMinutes, settingsSchema, type Settings } from './settings';
+import { retryDeadline } from './retry';
 import type { SearchLabeler } from './label';
 import { acquisitionRequestSchema, idempotencyKeySchema, searchRequestSchema, type SearchRequest, type SearchStatus } from './contracts';
 import type { Release } from '../types/prowlarr';
@@ -46,7 +47,7 @@ export type ExecutionOutcome='running'|'submitted'|'partial'|'rejected'|'uncerta
 export interface ExecutionReceipt {
   executionId:string;searchId:string;planId:string;version:number;outcome:ExecutionOutcome;updatedAt:string;
   client?:{id?:number;name:string;protocol?:string;defaultCategory?:string|null;configuredCategories?:Array<{clientCategory:string|null;categories:number[]|null}>};
-  dryRun:boolean;children:Array<{candidateId:string;outcome:ExecutionChildOutcome;message?:string}&Partial<EffectiveCategory>>;message?:string;
+  dryRun:boolean;children:Array<{candidateId:string;outcome:ExecutionChildOutcome;message?:string}&Partial<EffectiveCategory>>;message?:string;retryable?:boolean;
 }
 interface BoundExecution {
   planId:string; version:number; executionSource?:'manual'|'automation'|'acquisition'; automation?:AutomationAuthorization; acquisitionOwner?:string;
@@ -66,6 +67,13 @@ function timingFor(target: ArrTarget, hoursEarly: number, delayMinutes: number, 
   const available = target.provider === 'sonarr' ? eligibleAt !== undefined && eligibleAt <= now : target.available;
   return { available, eligibleAt, eligible: available && target.monitored && !target.hasFile && !target.queued };
 }
+function attemptScope(key: string): { provider: ArrProvider; sourceFingerprint: string; serviceId: number } | null {
+  const parts = key.split(':');
+  if (parts.length !== 5) return null;
+  const [provider, sourceFingerprint, serviceId] = parts;
+  if ((provider !== 'sonarr' && provider !== 'radarr') || !sourceFingerprint || !/^[a-f0-9]{64}$/.test(sourceFingerprint) || !serviceId || !/^\d+$/.test(serviceId)) return null;
+  return { provider, sourceFingerprint, serviceId: Number(serviceId) };
+}
 interface AutomationItem {
   targetId: string; titleId: string; title: string; kind: 'tv' | 'movie'; seasonNumber?: number; episodeNumber?: number;
   status: string; eligible: boolean; observedAt?: string; metadataAirDate?: string; eligibleAt?: string; nextAttemptAt?: string; lastAttemptAt?: string;
@@ -75,6 +83,8 @@ const automationClientId = (settings: Settings, provider: ArrProvider) =>
 const AUTOMATION_REVALIDATION_MAX_MS = 15_000;
 const isTransientVerificationError = (error: unknown): boolean =>
   error instanceof ApiError && (error.status === 0 || (error.status >= 500 && error.status <= 599));
+const isMissingDownloadClient = (error: unknown): boolean =>
+  error instanceof Error && error.message === 'download-client-unavailable';
 export interface ArrObservationPass { observedAt: number; ran: boolean; reason?: string }
 export const MAX_PROWLARR_MCP_CAPABILITY_TTL_MS = 35 * 60_000;
 function sanitizePrivateText<T>(value: T, secrets: string[]): T {
@@ -227,6 +237,7 @@ export class SearchRuntime {
   private internalMcpUrl?: string;
   private closed = false;
   private closing = false;
+  private lastRetryReconcile = 0;
   private closeJob?: Promise<void>;
   private passController?: AbortController;
   private pollJob?: Promise<ArrObservationPass>;
@@ -250,8 +261,10 @@ export class SearchRuntime {
     this.retryWindowMs = options.retryWindowMs ?? 60_000;
     this.store = options.store ?? openSearchStore(options.databasePath ?? 'data/media-scout-search.db');
     const saved = this.store.getSetting('application-settings');
-    const parsed = settingsSchema.parse(saved ?? options.initialSettings ?? defaultSettings);
-    if (!saved) this.store.setSetting('application-settings', parsed);
+    const raw = saved ?? options.initialSettings ?? defaultSettings;
+    const migrated = migrateSettings(raw);
+    const parsed = settingsSchema.parse(migrated);
+    if (!saved || migrated !== raw) this.store.setSetting('application-settings', parsed);
     if(!this.store.hasLiveLease('automation-pass',this.clock()))this.store.interruptQueuedAutomation(this.clock());
     this.store.recoverExecutions(this.clock());
     this.maintain();
@@ -261,7 +274,7 @@ export class SearchRuntime {
   }
 
   getSettings(): Settings {
-    const parsed = settingsSchema.safeParse(this.store.getSetting('application-settings'));
+    const parsed = settingsSchema.safeParse(migrateSettings(this.store.getSetting('application-settings')));
     if (!parsed.success) throw new Error('Saved application settings are invalid');
     return parsed.data;
   }
@@ -531,7 +544,7 @@ export class SearchRuntime {
     return this.labelBackfill;
   }
   saveSettings(value: unknown): { ok: true; settings: Settings } | { ok: false; issues: Array<{ path: PropertyKey[]; message: string; code: string }> } {
-    const parsed = settingsSchema.safeParse(value);
+    const parsed = settingsSchema.safeParse(migrateSettings(value));
     if (!parsed.success) return { ok: false, issues: parsed.error.issues.map(({ path, message, code }) => ({ path, message, code })) };
     const before = this.getSettings().integrations.prowlarr, after = parsed.data.integrations.prowlarr;
     if (before.url !== after.url || before.apiKey !== after.apiKey) {
@@ -852,6 +865,7 @@ export class SearchRuntime {
     else await validate();
     if(authorizedSource==='acquisition'&&(!passOwner||bound.acquisitionOwner!==passOwner||!this.store.ownsSearch(input.searchId,passOwner,this.clock())))throw new Error('execution-ownership-lost');
     if(automation&&!this.automationAuthorized(automation))throw new Error('automation-not-authorized');
+    if(authorizedSource!=='automation'&&input.idempotencyKey.startsWith('automation:'))throw new Error('idempotency-conflict');
     const settings=this.getSettings(),secrets=[settings.integrations.prowlarr.apiKey,settings.integrations.prowlarr.url];
     const payload={confirmationId:input.confirmationId,searchId:input.searchId,planId:input.planId,version:input.version,sourceFingerprint:bound.snapshot.source,client:bound.snapshot.client,clientName:safeText(bound.snapshot.client.name,secrets),defaultCategory:bound.snapshot.client.defaultCategory==null?null:safeText(bound.snapshot.client.defaultCategory,secrets),configuredCategories:this.publicCategoryMap(bound.snapshot.client,secrets),dryRun:bound.snapshot.dryRun,candidateIds:bound.candidates.map(c=>c.candidateId),...(automation?{automationMediaKey:automation.mediaKey}:{})};
     const hash=requestHash;
@@ -875,11 +889,13 @@ export class SearchRuntime {
       attempt:{startedAt:automation.attemptStartedAt,targetKeys:automation.targetKeys,failureBackoffMinMs:automation.failureBackoffMinMs,failureBackoffMaxMs:automation.failureBackoffMaxMs}} : undefined;
     const heartbeat=setInterval(()=>{try{if(!this.store.renewExecution(id,owner,this.clock(),30_000))leaseLost=true;}catch{leaseLost=true;}},5_000);
     heartbeat.unref();
-    const stoppedReceipt=(from:number,message:string):ExecutionReceipt=>{
+    const stoppedReceipt=(from:number,message:string,retryable=false):ExecutionReceipt=>{
+      if(retryable&&!this.store.markExecutionRetryable(id,owner,this.clock(),true)) throw new Error('execution-ownership-lost');
       for(let j=from;j<op.children.length;j++) if(op.children[j]!.state==='prepared'&&!this.store.updateExecutionChild(id,owner,this.clock(),j,'not-attempted',message)) throw new Error('execution-ownership-lost');
       const current=this.store.execution(id)!;
       const outcome=this.executionOutcome(current.children);
       const receipt=this.publicExecution(current,outcome,message);
+      if(retryable) receipt.retryable=true;
       if(!this.store.finishExecution(id,owner,this.clock(),outcome,receipt)) throw new Error('execution-ownership-lost');
       return receipt;
     };
@@ -893,7 +909,9 @@ export class SearchRuntime {
         try { if (!automation) sendClient=await this.validateExecutionSnapshot(input.searchId,input.planId,input.version,bound.snapshot,bound.candidates,authorizedSource); }
         catch (error) {
           if (authorizedSource === 'acquisition' && this.recordProwlarrFailure(error))
-            return stoppedReceipt(i, 'Prowlarr rate-limited the download-client check; remaining releases were not attempted.');
+            return stoppedReceipt(i, 'Prowlarr rate-limited the download-client check; remaining releases were not attempted.', true);
+          if (isMissingDownloadClient(error))
+            return stoppedReceipt(i, 'Download client verification was unavailable; remaining releases were not attempted.', true);
           return stoppedReceipt(i, 'Source, plan, candidate, client, or safety settings changed; remaining releases were not attempted.');
         }
         if(automation) {
@@ -902,7 +920,7 @@ export class SearchRuntime {
             if(leaseLost||!this.store.renewExecution(id,owner,this.clock(),30_000)) throw new Error('execution-ownership-lost');
             if(!this.automationAuthorized(automation)) return stoppedReceipt(i,'Automation pass, source, or routing settings changed; remaining releases were not attempted.');
             if ((this.store.getProviderDeadline(automation.provider) ?? 0)>this.clock() || (this.store.getProviderDeadline('prowlarr') ?? 0)>this.clock())
-              return stoppedReceipt(i,'Provider cooldown prevents verification; remaining releases were not attempted.');
+              return stoppedReceipt(i,'Provider cooldown prevents verification; remaining releases were not attempted.',true);
             const started = this.clock();
             const freshUntil = started + AUTOMATION_REVALIDATION_MAX_MS;
             let provider: 'arr'|'prowlarr' = 'arr';
@@ -918,17 +936,22 @@ export class SearchRuntime {
               if (!this.automationAuthorized(automation)) return stoppedReceipt(i,'Automation pass, source, or routing settings changed; remaining releases were not attempted.');
               if (this.clock()>freshUntil) continue;
               provider = 'arr';
-              if (!await scope.queueStillClear()) return stoppedReceipt(i,'Arr queue or source changed; remaining releases were not attempted.');
+              if (!await scope.queueStillClear()) {
+                const cooldown = (this.store.getProviderDeadline(automation.provider) ?? 0) > this.clock() || (this.store.getProviderDeadline('prowlarr') ?? 0) > this.clock();
+                return stoppedReceipt(i, cooldown ? 'Provider cooldown prevents verification; remaining releases were not attempted.' : 'Arr queue or source changed; remaining releases were not attempted.', cooldown);
+              }
               if (this.clock()>freshUntil) continue;
               verifyTiming = scope.verifyTiming;
             } catch (error) {
               if(error instanceof Error&&error.message==='execution-ownership-lost')throw error;
-              if(provider==='prowlarr' && this.recordProwlarrFailure(error)) return stoppedReceipt(i,'Prowlarr rate-limited verification; remaining releases were not attempted.');
-              if(error instanceof ApiError && error.status===429) return stoppedReceipt(i,'Arr rate-limited verification; remaining releases were not attempted.');
+              if(provider==='prowlarr' && this.recordProwlarrFailure(error)) return stoppedReceipt(i,'Prowlarr rate-limited verification; remaining releases were not attempted.',true);
+              if(error instanceof ApiError && error.status===429) return stoppedReceipt(i,'Arr rate-limited verification; remaining releases were not attempted.',true);
+              if (isMissingDownloadClient(error))
+                return stoppedReceipt(i,'Download client verification was unavailable; remaining releases were not attempted.',true);
               if (!isTransientVerificationError(error))
                 return stoppedReceipt(i,'Source, plan, candidate, client, or safety settings changed; remaining releases were not attempted.');
               if ((this.store.getProviderDeadline(automation.provider) ?? 0)>this.clock() || (this.store.getProviderDeadline('prowlarr') ?? 0)>this.clock())
-                return stoppedReceipt(i,'Provider cooldown prevents verification; remaining releases were not attempted.');
+                return stoppedReceipt(i,'Provider cooldown prevents verification; remaining releases were not attempted.',true);
               continue;
             }
             if(leaseLost||!this.store.renewExecution(id,owner,this.clock(),30_000))throw new Error('execution-ownership-lost');
@@ -942,7 +965,7 @@ export class SearchRuntime {
             },at=>grace(at)!);
             if(marked==='lost')throw new Error('execution-ownership-lost');
             if(marked==='stale')continue;
-            if('blocked' in marked)return stoppedReceipt(i,marked.blocked);
+            if('blocked' in marked)return stoppedReceipt(i,marked.blocked,marked.blocked.includes('Provider cooldown'));
             // SQLite readers can delay the commit. Undo this intent only here,
             // where this worker knows it has not called grab.
             const timingValid = verifyTiming(this.clock());
@@ -953,14 +976,14 @@ export class SearchRuntime {
             }
             verified=true; break;
           }
-          if (!verified) return stoppedReceipt(i,'Arr or routing verification temporarily unavailable; remaining releases were not attempted.');
+          if (!verified) return stoppedReceipt(i,'Arr or routing verification temporarily unavailable; remaining releases were not attempted.',true);
         }
        if(!automation) {
          if(this.closing||this.closed) return stoppedReceipt(i,'Runtime is shutting down; remaining releases were not attempted.');
          if(authorizedSource==='acquisition'&&(!passOwner||!this.store.ownsSearch(input.searchId,passOwner,this.clock())))return stoppedReceipt(i,'Acquisition ownership lease was lost; remaining releases were not attempted.');
          if(leaseLost||!this.store.renewExecution(id,owner,this.clock(),30_000)) throw new Error('execution-ownership-lost');
        }
-       if(!sendClient) return stoppedReceipt(i,'Download client verification was unavailable; remaining releases were not attempted.');
+       if(!sendClient) return stoppedReceipt(i,'Download client verification was unavailable; remaining releases were not attempted.',true);
        if(!automation && !this.store.updateExecutionChild(id,owner,this.clock(),i,'sending',undefined,grace())) throw new Error('execution-ownership-lost');
       try {
         await sendClient.grab!(release,bound.snapshot.client.id);
@@ -1043,14 +1066,35 @@ export class SearchRuntime {
     if (!ownsPass()) return { observedAt: now, ran: false, reason: 'lease-lost' };
     if (!settings.monitoring.enabled) return { observedAt: now, ran: false, reason: 'automation-disabled' };
     if (!this.internalMcpUrl || this.missingSettings(settings).length) return { observedAt: now, ran: false, reason: 'settings-incomplete' };
-    if (this.store.activeForegroundSearchCount(now) >= settings.search.concurrentSearches || this.store.hasQueuedForeground()) return { observedAt: now, ran: false, reason: 'capacity' };
-    if (['prowlarr','model'].some(provider => (this.store.getProviderDeadline(provider) ?? 0) > now)) return { observedAt: now, ran: false, reason: 'provider-cooldown' };
     const sources = { sonarr: observationSource('sonarr', settings), radarr: observationSource('radarr', settings) };
     const sonarrSource = sources.sonarr;
     const offsets = new Map(sonarrSource ? this.store.airingOffsets(sonarrSource).map(offset => [offset.titleId, offset.hoursEarly]) : []);
     const delayMinutes = settings.monitoring.airingDelayMinutes;
+    const timingByKey = new Map<string, ReturnType<typeof timingFor>>();
+    for (const target of snapshot.targets) {
+      timingByKey.set(target.key, timingFor(target, target.provider === 'sonarr' && offsets.size ? offsets.get(titleId(mediaKey(target))) ?? 0 : 0, delayMinutes, now));
+    }
+    // Reconcile retry state before capacity or provider gates so a moved item
+    // does not keep a stale penalty. Absent targets only clear when the current
+    // observation is authoritative for their provider and series.
+    for (const attempt of this.store.automationAttempts()) {
+      const scope = attemptScope(attempt.target);
+      if (!scope) continue;
+      const observation = snapshot[scope.provider];
+      if (!observation.known || !observation.sourceFingerprint) continue;
+      if (observation.sourceFingerprint !== scope.sourceFingerprint || scope.sourceFingerprint !== sources[scope.provider]) continue;
+      const timing = timingByKey.get(attempt.target);
+      if (timing) {
+        if (!timing.available) this.store.setAutomationAttempt(attempt.target, { ...attempt, failCount: 0, deadline: 0, graceUntil: 0, physicalKey: null });
+        continue;
+      }
+      if (scope.provider === 'sonarr' && observation.diagnostics.unknownSeriesIds?.includes(scope.serviceId)) continue;
+      this.store.setAutomationAttempt(attempt.target, { ...attempt, failCount: 0, deadline: 0, graceUntil: 0, physicalKey: null });
+    }
+    if (this.store.activeForegroundSearchCount(now) >= settings.search.concurrentSearches || this.store.hasQueuedForeground()) return { observedAt: now, ran: false, reason: 'capacity' };
+    if (['prowlarr','model'].some(provider => (this.store.getProviderDeadline(provider) ?? 0) > now)) return { observedAt: now, ran: false, reason: 'provider-cooldown' };
     const eligible = snapshot.targets.filter(target => snapshot[target.provider].known && target.sourceFingerprint === sources[target.provider]
-      && timingFor(target, target.provider === 'sonarr' && offsets.size ? offsets.get(titleId(mediaKey(target))) ?? 0 : 0, delayMinutes, now).eligible
+      && timingByKey.get(target.key)!.eligible
       && !(target.provider === 'sonarr' && snapshot.sonarr.diagnostics.unknownSeriesIds?.includes(target.serviceId))
       && !observedGrace.has(mediaKey(target)) && !this.store.getMediaGrace(mediaKey(target),now)
       && (this.store.getAutomationAttempt(target.key)?.deadline ?? 0) <= now);
@@ -1082,14 +1126,29 @@ export class SearchRuntime {
     const { prompt, kind, selectedTargets, deferredTargets } = brief;
     if (!ownsPass()) return {observedAt:this.clock(),ran:false,reason:'lease-lost'};
     const searchId = randomUUID();
-    this.store.enqueueSearch({ searchId, prompt: JSON.stringify({ version: 3, prompt, kind }), now, source: 'automation',
-      context: { passOwner, workload:{selectedTargets:selectedTargets.length,deferredTargets} } });
     const priorFailures=new Map(selectedTargets.map(target=>[target.key,this.store.getAutomationAttempt(target.key)?.failCount??0]));
+    const timing = selectedTargets.map(target => ({
+      titleId: titleId(mediaKey(target)),
+      ...(typeof target.context.seasonNumber === 'number' ? { seasonNumber: target.context.seasonNumber } : {}),
+      ...(typeof target.context.episodeNumber === 'number' ? { episodeNumber: target.context.episodeNumber } : {}),
+      airAt: target.airAt,
+      hoursEarly: target.provider === 'sonarr' && offsets.size ? offsets.get(titleId(mediaKey(target))) ?? 0 : 0,
+      delayMinutes,
+      eligibleAt: timingByKey.get(target.key)?.eligibleAt,
+      now,
+    }));
+    this.store.enqueueSearch({ searchId, prompt: JSON.stringify({ version: 3, prompt, kind }), now, source: 'automation',
+      context: { passOwner, workload:{selectedTargets:selectedTargets.length,deferredTargets}, timing,
+        targetKeys: selectedTargets.map(target => target.key),
+        priorFailures: Object.fromEntries(priorFailures),
+        retryBackoffMinMs: settings.monitoring.failureBackoffMinMinutes * 60_000,
+        retryBackoffMaxMs: settings.monitoring.failureBackoffMaxMinutes * 60_000,
+        searchRetryMs: settings.monitoring.searchRetryMinutes * 60_000 } });
     const owner = this.store.newOwner(), work = this.store.claimAutomationSearchById(searchId, owner, now, 900_000);
     if (!work) {this.store.interruptAutomationSearch(searchId,this.clock());return { observedAt: this.clock(), ran: false, reason: 'claim-unavailable' };}
     this.store.setSetting(`automation-group-last:${selectedGroup![0]}`,now);
     const attemptDeadline = now + settings.monitoring.searchRetryMinutes * 60_000;
-    for (const target of selectedTargets) this.store.setAutomationAttempt(target.key, { lastAttempt: now, failCount: priorFailures.get(target.key)??0, deadline: attemptDeadline, graceUntil: 0 });
+    for (const target of selectedTargets) this.store.setAutomationAttempt(target.key, { lastAttempt: now, failCount: priorFailures.get(target.key)??0, deadline: attemptDeadline, graceUntil: 0, physicalKey: searchId });
     const completion = this.executeWork(work, controller.signal);
     this.queueLabel(searchId, prompt);
     const result = await completion;
@@ -1116,19 +1175,19 @@ export class SearchRuntime {
       }
     }
     if (!ownsPass()) return { observedAt: this.clock(), ran: false, reason: 'lease-lost' };
-    if (receipt?.outcome === 'rejected') return { observedAt: this.clock(), ran: true, reason: 'rejected' };
+    const rejected = receipt?.outcome === 'rejected';
     const failed = ['failed','interrupted','budget-exhausted'].includes(result.status);
+    const retryable = failed || result.status === 'no-match' || executionFailed || rejected || receipt?.retryable === true;
     const mediaGrace = this.store.getMediaGrace(groupKey,this.clock());
     for (const target of selectedTargets) {
-      const isFailed=failed||executionFailed;
-      const failCount = isFailed ? (priorFailures.get(target.key) ?? 0) + 1 : 0;
-      const minutes = isFailed
-        ? Math.min(settings.monitoring.failureBackoffMaxMinutes, settings.monitoring.failureBackoffMinMinutes * 2 ** Math.min(20, failCount - 1))
-        : settings.monitoring.searchRetryMinutes;
-      this.store.setAutomationAttempt(target.key, { lastAttempt: now, failCount, deadline: mediaGrace ?? this.clock() + minutes * 60_000, graceUntil: 0 });
+      const failCount = retryable ? (priorFailures.get(target.key) ?? 0) + 1 : 0;
+      const minutes = retryable ? retryBackoffMinutes(failCount, settings) : settings.monitoring.searchRetryMinutes;
+      const deadline = retryDeadline(this.clock(), minutes, mediaGrace, retryable);
+      this.store.setAutomationAttempt(target.key, { lastAttempt: now, failCount, deadline, graceUntil: 0, physicalKey: searchId });
     }
+    this.store.markAutomationRetryReconciled(searchId);
     if (!this.store.ownsLease('automation-pass', passOwner, this.clock())) return { observedAt: this.clock(), ran: false, reason: 'lease-lost' };
-    return { observedAt: this.clock(), ran: true, reason: result.status };
+    return { observedAt: this.clock(), ran: true, reason: rejected ? 'rejected' : result.status };
   }
 
 
@@ -1340,9 +1399,11 @@ export class SearchRuntime {
   }
   private maintain(): void {
     for (const [token, capability] of this.prowlarrCapabilities) if (capability.expiresAt <= this.clock()) this.revokeProwlarrMcpCapability(token);
-    this.store.recoverExecutions(this.clock());
-    this.store.recoverExpiredSearchWork(this.clock());
-    this.store.maintain(this.clock());
+    const now = this.clock();
+    this.store.recoverExecutions(now);
+    this.store.recoverExpiredSearchWork(now);
+    if (now - this.lastRetryReconcile >= 30_000) { this.lastRetryReconcile = now; this.store.reconcileAutomationRetries(now); }
+    this.store.maintain(now);
   }
   private dispatching = false;
   private dispatchQueued(): void {

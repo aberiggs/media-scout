@@ -35,7 +35,7 @@ export default function App() {
         const path = issue.path?.join('.') ?? ''
         const field = settingsFieldLabels[path] ?? path
         const reason = issue.message ?? 'is invalid'
-        return `${field ? `${field}: ` : ''}${reason.replace('failureBackoffMinMinutes', 'Initial failure backoff (minutes)')}`
+        return `${field ? `${field}: ` : ''}${reason.replace('failureBackoffMinMinutes', 'Initial retry backoff (minutes)')}`
       })
       throw new Error(details.length ? `Settings could not be saved. ${details.join('; ')}` : `Settings could not be saved (HTTP ${response.status}). Check the values and try again.`)
     }
@@ -105,7 +105,7 @@ export default function App() {
                <DownloadClientField key={`movie:${clientListRevision}`} disabled={unsavedProwlarr} label="Movie download client" value={settings.integrations.prowlarr.movieClientId} onChange={value => setSettings(s => ({ ...s, integrations: { ...s.integrations, prowlarr: { ...s.integrations.prowlarr, movieClientId: value } } }))}/>
                <p className="field-hint">{unsavedProwlarr ? 'Save the Prowlarr connection first, then select its download clients.' : 'These are automation defaults; manual searches still choose a client explicitly before confirmation.'}</p>
               <Toggle label="Dry-run mode" description="Search and compare, but never submit a download. Live searches still use model/indexer calls." checked={settings.safety.dryRun} onChange={dryRun => setSettings(s => ({ ...s, safety: { dryRun } }))}/>
-               <div className="field-grid">{([['Check interval (minutes)', 'intervalMinutes', 1, 35791], ['Delay after air time (minutes)', 'airingDelayMinutes', 0, 1440], ['Search-only retry (minutes)', 'searchRetryMinutes', 1, 525600], ['Initial failure backoff (minutes)', 'failureBackoffMinMinutes', 1, 35791], ['Maximum failure backoff (minutes)', 'failureBackoffMaxMinutes', 1, 35791], ['Queue appearance grace (minutes)', 'queueGraceMinutes', 1, 1440]] as const).map(([label, key, min, max]) => <label className="field number-field" key={key}>{label}<input type="number" min={min} max={max} step="1" required value={Number.isNaN(settings.monitoring[key]) ? '' : settings.monitoring[key]} onChange={event => setSettings(s => ({ ...s, monitoring: { ...s.monitoring, [key]: numericValue(event.target.value) } }))}/><span className="field-hint">{min}–{max.toLocaleString()}</span></label>)}</div>
+               <div className="field-grid">{([['Check interval (minutes)', 'intervalMinutes', 1, 35791], ['Delay after air time (minutes)', 'airingDelayMinutes', 0, 1440], ['Search-only retry (minutes)', 'searchRetryMinutes', 1, 525600], ['Initial retry backoff (minutes)', 'failureBackoffMinMinutes', 1, 35791], ['Maximum retry backoff (minutes)', 'failureBackoffMaxMinutes', 1, 35791], ['Queue appearance grace (minutes)', 'queueGraceMinutes', 1, 1440]] as const).map(([label, key, min, max]) => <label className="field number-field" key={key}>{label}<input type="number" min={min} max={max} step="1" required value={Number.isNaN(settings.monitoring[key]) ? '' : settings.monitoring[key]} onChange={event => setSettings(s => ({ ...s, monitoring: { ...s.monitoring, [key]: numericValue(event.target.value) } }))}/><span className="field-hint">{min}–{max.toLocaleString()}</span></label>)}</div>
               <p className="field-hint">The airing delay is added to every Sonarr episode's air time before each show's Hours early option is applied. After finite appearance grace, unmatched downloads may be retried. Scout does not inspect or cancel qBittorrent jobs.</p>
              </Section>
            </div><aside className="right-rail" aria-label="Instance information">
@@ -157,8 +157,8 @@ const settingsFieldLabels: Record<string, string> = {
   'ai.apiKey': 'AI API key', 'ai.model': 'Model', 'ai.baseUrl': 'AI API base URL',
    'ai.preferences': 'Automation media preferences', 'monitoring.allowDownloads': 'Allow automatic downloads', 'monitoring.intervalMinutes': 'Check interval (minutes)',
   'monitoring.airingDelayMinutes': 'Delay after air time (minutes)',
-  'monitoring.searchRetryMinutes': 'Search-only retry (minutes)', 'monitoring.failureBackoffMinMinutes': 'Initial failure backoff (minutes)',
-  'monitoring.failureBackoffMaxMinutes': 'Maximum failure backoff (minutes)', 'monitoring.queueGraceMinutes': 'Queue appearance grace (minutes)',
+  'monitoring.searchRetryMinutes': 'Search-only retry (minutes)', 'monitoring.failureBackoffMinMinutes': 'Initial retry backoff (minutes)',
+  'monitoring.failureBackoffMaxMinutes': 'Maximum retry backoff (minutes)', 'monitoring.queueGraceMinutes': 'Queue appearance grace (minutes)',
   'search.maxDecisions': 'Model decisions', 'search.maxSearches': 'Indexer searches', 'search.deadlineMinutes': 'Time limit (minutes)', 'search.concurrentSearches': 'Concurrent searches',
 }
 const numericValue = (value: string): number => value.trim() === '' ? Number.NaN : Number(value)

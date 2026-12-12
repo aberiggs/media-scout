@@ -12,7 +12,7 @@ describe('execution journal', () => {
       const now=1_800_000_000_000;
       store.createExecution({id:'auto-exec',key:'auto-key',hash:'hash',searchId:'auto-search',planId:'plan',version:2,payload:{},children:[{candidateId:'candidate',physicalKey:'physical',state:'prepared'}],owner:'owner',now,leaseUntil:now+30_000});
       const grace={mediaKey:'sonarr:show',graceUntil:now+30*60_000,attempt:{startedAt:now,targetKeys:['episode-1'],failureBackoffMinMs:60_000,failureBackoffMaxMs:10*60_000}};
-      store.setAutomationAttempt('episode-1',{lastAttempt:now,failCount:1,deadline:now+120*60_000,graceUntil:0});
+      store.setAutomationAttempt('episode-1',{lastAttempt:now,failCount:1,deadline:now+120*60_000,graceUntil:0,physicalKey:'auto-search'});
       expect(store.updateExecutionChild('auto-exec','owner',now,0,'sending',undefined,grace)).toBe(true);
       store.close();store=openSearchStore(path);
       expect(store.getMediaGrace('sonarr:show',now)).toBe(grace.graceUntil);
@@ -24,12 +24,100 @@ describe('execution journal', () => {
       expect(store.getAutomationAttempt('episode-1')).toMatchObject({deadline:now+1+2*60_000,failCount:2});
     } finally {store.close();rmSync(dir,{recursive:true,force:true});}
   });
+  it('preserves a retryable stop and media grace through execution recovery', () => {
+    const store = openSearchStore(':memory:');
+    const now = 1_800_000_000_000;
+    store.createExecution({ id: 'retryable-crash', key: 'automation:search', hash: 'hash', searchId: 'search', planId: 'plan', version: 2, payload: { automationMediaKey: 'sonarr:show' }, children: [{ candidateId: 'c1', physicalKey: 'p1', state: 'prepared' }, { candidateId: 'c2', physicalKey: 'p2', state: 'prepared' }], owner: 'owner', now, leaseUntil: now + 30_000 });
+    expect(store.markExecutionRetryable('retryable-crash', 'owner', now, true)).toBe(true);
+    const grace = { mediaKey: 'sonarr:show', graceUntil: now + 30 * 60_000 };
+    expect(store.updateExecutionChild('retryable-crash', 'owner', now + 1, 0, 'sending', undefined, grace)).toBe(true);
+    expect(store.updateExecutionChild('retryable-crash', 'owner', now + 2, 0, 'submitted', undefined, grace)).toBe(true);
+    expect(store.recoverExecutions(now + 30_000)).toBe(1);
+    expect(store.execution('retryable-crash')?.receipt).toMatchObject({ retryable: true });
+    expect(store.getMediaGrace('sonarr:show', now + 30_000)).not.toBeNull();
+    store.close();
+  });
+  it('reconciles a retryable stop after reopening the journal', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'execution-retry-reconcile-')), path = join(dir, 'search.db');
+    let store = openSearchStore(path);
+    try {
+      const now = 1_800_000_000_000, searchId = 'auto-search', target = 'sonarr:source:4:40:41';
+      store.enqueueSearch({ searchId, prompt: 'scheduled', now, source: 'automation', context: { targetKeys: [target], priorFailures: { [target]: 1 }, retryBackoffMinMs: 30 * 60_000, retryBackoffMaxMs: 1440 * 60_000 } });
+      store.claimAutomationSearchById(searchId, 'owner', now, 1000);
+      store.setAutomationAttempt(target, { lastAttempt: now, failCount: 1, deadline: now + 30 * 60_000, graceUntil: 0, physicalKey: searchId });
+      store.finishSearch(searchId, 'matched', { version: 1, status: 'matched', counts: { decisions: 0, searches: 0, candidates: 0 } }, now);
+      store.createExecution({ id: 'auto-exec', key: `automation:${searchId}`, hash: 'hash', searchId, planId: 'plan', version: 2, payload: { automationMediaKey: 'sonarr:show' }, children: [{ candidateId: 'c1', physicalKey: 'p1', state: 'prepared' }, { candidateId: 'c2', physicalKey: 'p2', state: 'prepared' }], owner: 'owner', now, leaseUntil: now + 30_000 });
+      const grace = { mediaKey: 'sonarr:show', graceUntil: now + 30 * 60_000 };
+      expect(store.updateExecutionChild('auto-exec', 'owner', now + 1, 0, 'sending', undefined, grace)).toBe(true);
+      expect(store.updateExecutionChild('auto-exec', 'owner', now + 2, 0, 'submitted', undefined, grace)).toBe(true);
+      expect(store.markExecutionRetryable('auto-exec', 'owner', now + 3, true)).toBe(true);
+      store.close();
+      store = openSearchStore(path);
+      expect(store.recoverExecutions(now + 30_000)).toBe(1);
+      expect(store.execution('auto-exec')?.receipt).toMatchObject({ retryable: true });
+      expect(store.reconcileAutomationRetries(now + 30_001)).toBe(1);
+      expect(store.getAutomationAttempt(target)).toMatchObject({ failCount: 2, deadline: now + 3 + 60 * 60_000 });
+      expect(store.getMediaGrace('sonarr:show', now + 30_001)).not.toBeNull();
+    } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it('clears a seeded streak when a successful execution is recovered', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'execution-success-reconcile-')), path = join(dir, 'search.db');
+    let store = openSearchStore(path);
+    try {
+      const now = 1_800_000_000_000, searchId = 'auto-success', target = 'sonarr:source:4:40:41';
+      store.enqueueSearch({ searchId, prompt: 'scheduled', now, source: 'automation', context: { targetKeys: [target], priorFailures: { [target]: 2 }, retryBackoffMinMs: 30 * 60_000, retryBackoffMaxMs: 1440 * 60_000, searchRetryMs: 120 * 60_000 } });
+      store.claimAutomationSearchById(searchId, 'owner', now, 1000);
+      store.setAutomationAttempt(target, { lastAttempt: now, failCount: 2, deadline: now + 30 * 60_000, graceUntil: 0, physicalKey: searchId });
+      store.finishSearch(searchId, 'matched', { version: 1, status: 'matched', counts: { decisions: 0, searches: 0, candidates: 0 } }, now);
+      store.createExecution({ id: 'auto-exec', key: `automation:${searchId}`, hash: 'hash', searchId, planId: 'plan', version: 2, payload: { automationMediaKey: 'sonarr:show' }, children: [{ candidateId: 'c1', physicalKey: 'p1', state: 'prepared' }], owner: 'owner', now, leaseUntil: now + 30_000 });
+      const grace = { mediaKey: 'sonarr:show', graceUntil: now + 30 * 60_000 };
+      expect(store.updateExecutionChild('auto-exec', 'owner', now + 1, 0, 'sending', undefined, grace)).toBe(true);
+      expect(store.updateExecutionChild('auto-exec', 'owner', now + 2, 0, 'submitted', undefined, grace)).toBe(true);
+      store.close();
+      store = openSearchStore(path);
+      expect(store.recoverExecutions(now + 45 * 60_000)).toBe(1);
+      expect(store.reconcileAutomationRetries(now + 45 * 60_000 + 1)).toBe(1);
+      expect(store.getAutomationAttempt(target)).toMatchObject({ failCount: 0, deadline: now + 30 * 60_000 });
+      expect(store.getMediaGrace('sonarr:show', now + 45 * 60_000)).toBeNull();
+    } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+  it.each([false, true])('reconciles an undone send without its provisional grace (earlier submission: %s)', priorSend => {
+    const dir = mkdtempSync(join(tmpdir(), 'execution-undo-reconcile-')), path = join(dir, 'search.db');
+    let store = openSearchStore(path);
+    try {
+      const now = 1_800_000_000_000, searchId = 'auto-undo', target = 'sonarr:source:4:40:41', index = priorSend ? 1 : 0;
+      store.enqueueSearch({ searchId, prompt: 'scheduled', now, source: 'automation', context: { targetKeys: [target], priorFailures: { [target]: 1 }, retryBackoffMinMs: 30 * 60_000, retryBackoffMaxMs: 1440 * 60_000, searchRetryMs: 120 * 60_000 } });
+      store.claimAutomationSearchById(searchId, 'owner', now, 1000);
+      store.setAutomationAttempt(target, { lastAttempt: now, failCount: 1, deadline: now + 30 * 60_000, graceUntil: 0, physicalKey: searchId });
+      store.finishSearch(searchId, 'matched', { version: 1, status: 'matched', counts: { decisions: 0, searches: 0, candidates: 0 } }, now);
+      const children = Array.from({ length: priorSend ? 2 : 1 }, (_, i) => ({ candidateId: `c${i}`, physicalKey: `p${i}`, state: 'prepared' as const }));
+      store.createExecution({ id: 'auto-exec', key: `automation:${searchId}`, hash: 'hash', searchId, planId: 'plan', version: 2, payload: { automationMediaKey: 'sonarr:show' }, children, owner: 'owner', now, leaseUntil: now + 30_000 });
+      expect(store.acquireLease('automation-pass', 'pass', now, 900_000)).toBe(true);
+      const grace = { mediaKey: 'sonarr:show', passOwner: 'pass', graceUntil: now + 30 * 60_000, attempt: { startedAt: now, targetKeys: [target], failureBackoffMinMs: 30 * 60_000, failureBackoffMaxMs: 1440 * 60_000 } };
+      if (priorSend) {
+        expect(store.updateExecutionChild('auto-exec', 'owner', now + 1, 0, 'sending', undefined, grace)).toBe(true);
+        expect(store.updateExecutionChild('auto-exec', 'owner', now + 2, 0, 'submitted', undefined, grace)).toBe(true);
+      }
+      const provisional = { ...grace, graceUntil: now + 45 * 60_000 };
+      const marked = store.beginAutomationSend('auto-exec', 'owner', index, () => now + 3, now + 15_000, () => undefined, () => provisional);
+      if (typeof marked !== 'object' || !('started' in marked)) throw new Error('Sending intent was not recorded');
+      expect(store.resetUnsentAutomationChild('auto-exec', 'owner', index, () => now + 4, marked.started)).toBe(true);
+      store.close();
+      store = openSearchStore(path);
+      expect(store.recoverExecutions(now + 200 * 60_000)).toBe(1);
+      if (priorSend) expect(store.execution('auto-exec')?.graceUntil).toBe(now + 30 * 60_000);
+      expect(store.reconcileAutomationRetries(now + 200 * 60_000 + 1)).toBe(1);
+      expect(store.getAutomationAttempt(target)).toMatchObject(priorSend
+        ? { failCount: 0, deadline: now + 30 * 60_000 }
+        : { failCount: 0, deadline: now + 30_000 + 120 * 60_000 });
+    } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
   it('retains grace for a possibly accepted send recovered after process restart', () => {
     const dir=mkdtempSync(join(tmpdir(),'execution-recovery-grace-')),path=join(dir,'search.db');
     let store=openSearchStore(path);
     try {
       store.createExecution({id:'auto-crash',key:'crash-key',hash:'hash',searchId:'auto-search',planId:'plan',version:2,payload:{},children:[{candidateId:'candidate',physicalKey:'physical',state:'prepared'}],owner:'owner',now:100,leaseUntil:200});
-      store.setAutomationAttempt('movie-7',{lastAttempt:100,failCount:0,deadline:720_000,graceUntil:0});
+      store.setAutomationAttempt('movie-7',{lastAttempt:100,failCount:0,deadline:720_000,graceUntil:0,physicalKey:'auto-search'});
       store.updateExecutionChild('auto-crash','owner',101,0,'sending',undefined,{mediaKey:'radarr:movie:7',graceUntil:180_000,attempt:{startedAt:100,targetKeys:['movie-7'],failureBackoffMinMs:60_000,failureBackoffMaxMs:600_000}});
       store.close();store=openSearchStore(path);
       expect(store.recoverExecutions(201)).toBe(1);
@@ -46,7 +134,7 @@ describe('execution journal', () => {
       const grace={mediaKey:'movie',passOwner:'pass',graceUntil:181_000,attempt};
       const children=Array.from({length:priorSend?2:1},(_,i)=>({candidateId:`c${i}`,physicalKey:`physical${i}`,state:'prepared' as const}));
       expect(store.acquireLease('automation-pass','pass',now,900_000)).toBe(true);
-      store.setAutomationAttempt('target',{lastAttempt:now,failCount:1,deadline:initialDeadline,graceUntil:0});
+      store.setAutomationAttempt('target',{lastAttempt:now,failCount:1,deadline:initialDeadline,graceUntil:0,physicalKey:'search'});
       expect(store.createExecution({id:'exec',key:'key',hash:'hash',searchId:'search',planId:'plan',version:2,payload:{automationMediaKey:grace.mediaKey},children,owner:'owner',now,leaseUntil})).toBe('created');
       if(priorSend) {
         expect(store.updateExecutionChild('exec','owner',now+1,0,'sending',undefined,grace)).toBe(true);

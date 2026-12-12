@@ -156,6 +156,15 @@ describe('execution API through real Prowlarr HTTP adapter',()=>{
     expect(response.body).not.toContain('automatic-execution');
     expect(f.posts).toHaveLength(0);
   });
+  it('reserves the automation idempotency namespace for scheduled work',async()=>{
+    const f=await fixture();
+    const confirmation=await f.runtime.prepareExecution({searchId:f.searchId,planId:'plan-one',version:2,candidateIds:f.candidateIds,downloadClientId:7});
+    const body={confirmationId:confirmation.confirmationId,searchId:f.searchId,planId:'plan-one',version:2,idempotencyKey:'automation:manual'};
+    const response=await f.app.inject({method:'POST',url:'/api/v2/executions/commit',payload:body});
+    expect(response.statusCode).toBe(409);
+    expect(response.json().code).toBe('idempotency-conflict');
+    expect(f.posts).toHaveLength(0);
+  });
   it('permits explicit manual confirmation of a finished automation plan but not while its pass is active',async()=>{
     const f=await fixture('reject',false,false,{automation:true});
     const input={searchId:f.searchId,planId:'plan-one',version:2,candidateIds:f.candidateIds,downloadClientId:7};

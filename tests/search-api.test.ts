@@ -731,7 +731,219 @@ describe('search-first HTTP contract', () => {
       await new Promise<void>((resolve,reject)=>responses.close(error=>error?reject(error):resolve()));
     }
   });
-  it.each(['title-offset','title-offset-reset','delay-changed','delay-changed-early','early-first-transient','early-second-transient','early-cooldown','early-retry-cooldown','early-429','journal-stale-once','post-journal-stale-once','post-journal-stale-tail-once','route','route-during-arr','new-queue','late-queue','stale-observation','stale-once','stale-queue','stale-settings','retry-settings','arr-transient','episode-transient','queue-transient','arr-exhausted','routing-transient','routing-exhausted','routing-429','arr-429','same-plan-tail','tail-transient-exhausted','external-tail','identity-mismatch-same-title','grab-429','dry-run','journal-stale','post-journal-stale','post-journal-stale-tail'] as const)('fences automatic sending at the %s boundary', async mode => {
+  it('records the airing timing used for an automation search', async () => {
+    const now = Date.parse('2026-11-24T12:00:00Z');
+    const { app, runtime } = await fixture({
+      sonarr: {
+        getSeries: async () => [{ id: 4, tvdbId: 40, title: 'Show 4', titleSlug: 'show-4', seriesType: 'standard', monitored: true, seasons: [], alternateTitles: [] }],
+        getEpisodes: async id => [{ id: 41, seriesId: id, seasonNumber: 1, episodeNumber: 1, absoluteEpisodeNumber: 1, title: 'Episode 1', airDate: '2026-11-24', airDateUtc: '2026-11-24T11:00:00Z', finaleType: null, monitored: true, hasFile: false }],
+        getQueue: async () => [],
+      },
+    }, () => now);
+    runtime.saveSettings({ ...runtime.getSettings(), monitoring: { ...runtime.getSettings().monitoring, enabled: true, allowDownloads: true, airingDelayMinutes: 60 } });
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    await runtime.poll();
+    const payload = runtime.store.getObservation('sonarr')?.payload as { sourceFingerprint: string; targets: Array<{ key: string; serviceId: number; externalId: number }> };
+    const target = payload.targets[0]!;
+    const titleId = createHash('sha256').update(`automation-title:sonarr:${payload.sourceFingerprint}:4:40`).digest('hex').slice(0, 24);
+    expect(titleId).toHaveLength(24);
+    (runtime as any).executeWork = async (work: { searchId: string }) => {
+      runtime.store.finishSearch(work.searchId, 'no-match', {}, now);
+      return { status: 'no-match', counts: { decisions: 0, searches: 0, candidates: 0 } };
+    };
+    const owner = runtime.store.newOwner();
+    runtime.store.acquireLease('automation-pass', owner, now, 900_000);
+    const snapshot = { observedAt: now, sonarr: { ...payload, targets: [target] }, radarr: { known: false, observedAt: now, targets: [], queue: [], diagnostics: { unidentifiedQueueRows: 0 } }, targets: [target] };
+    const result = await (runtime as any).runAutomationWork(snapshot, new AbortController(), owner, new Set());
+    expect(result).toMatchObject({ ran: true });
+    const searchId = runtime.store.listSearches(1, true)[0]!.searchId;
+    expect(runtime.store.searchWorkContext(searchId)).toMatchObject({ timing: [{ titleId, seasonNumber: 1, episodeNumber: 1, airAt: Date.parse('2026-11-24T11:00:00Z'), hoursEarly: 0, delayMinutes: 60, eligibleAt: now, now }] });
+  });
+  it('advances an existing retry streak for a retryable execution stop', async () => {
+    const now = Date.parse('2026-11-24T12:00:00Z');
+    const { app, runtime } = await fixture({
+      sonarr: {
+        getSeries: async () => [{ id: 4, tvdbId: 40, title: 'Show 4', titleSlug: 'show-4', seriesType: 'standard', monitored: true, seasons: [], alternateTitles: [] }],
+        getEpisodes: async id => [{ id: 41, seriesId: id, seasonNumber: 1, episodeNumber: 1, absoluteEpisodeNumber: 1, title: 'Episode 1', airDate: '2026-11-24', airDateUtc: '2026-11-24T11:00:00Z', finaleType: null, monitored: true, hasFile: false }],
+        getQueue: async () => [],
+      },
+    }, () => now);
+    runtime.saveSettings({ ...runtime.getSettings(), monitoring: { ...runtime.getSettings().monitoring, enabled: true, allowDownloads: true }, safety: { dryRun: false }, integrations: { ...runtime.getSettings().integrations, prowlarr: { ...runtime.getSettings().integrations.prowlarr, tvClientId: 7 } } });
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    await runtime.poll();
+    const payload = runtime.store.getObservation('sonarr')?.payload as { targets: Array<{ key: string }> };
+    const target = payload.targets[0]!;
+    runtime.store.setAutomationAttempt(target.key, { lastAttempt: now - 60_000, failCount: 2, deadline: now, graceUntil: 0 });
+    (runtime as any).executeWork = async (work: { searchId: string }) => {
+      runtime.store.finishSearch(work.searchId, 'matched', { version: 1, plan: { version: 2, status: 'matched', selections: [], covered: [], gaps: [], deferred: [], broadCoverage: 'none', scopeGaps: [] }, counts: { decisions: 0, searches: 0, candidates: 0 } }, now);
+      return { status: 'matched', counts: { decisions: 0, searches: 0, candidates: 0 } };
+    };
+    (runtime as any).executeAutomationPlan = async () => ({ executionId: 'e', searchId: 's', planId: 'p', version: 2, outcome: 'not-attempted', updatedAt: new Date(now).toISOString(), dryRun: false, children: [], retryable: true });
+    const owner = runtime.store.newOwner();
+    runtime.store.acquireLease('automation-pass', owner, now, 900_000);
+    const snapshot = { observedAt: now, sonarr: { ...payload, targets: [target] }, radarr: { known: false, observedAt: now, targets: [], queue: [], diagnostics: { unidentifiedQueueRows: 0 } }, targets: [target] };
+    await expect((runtime as any).runAutomationWork(snapshot, new AbortController(), owner, new Set())).resolves.toMatchObject({ ran: true });
+    expect(runtime.store.getAutomationAttempt(target.key)).toMatchObject({ failCount: 3, deadline: now + 180 * 60_000 });
+  });
+  it('clears an automation retry backoff when the target is no longer due', async () => {
+    const now = Date.parse('2026-11-24T12:00:00Z');
+    const { app, runtime } = await fixture({
+      sonarr: {
+        getSeries: async () => [{ id: 4, tvdbId: 40, title: 'Show 4', titleSlug: 'show-4', seriesType: 'standard', monitored: true, seasons: [], alternateTitles: [] }],
+        getEpisodes: async id => [{ id: 41, seriesId: id, seasonNumber: 1, episodeNumber: 1, absoluteEpisodeNumber: 1, title: 'Episode 1', airDate: '2026-11-27', airDateUtc: '2026-11-27T12:00:00Z', finaleType: null, monitored: true, hasFile: false }],
+        getQueue: async () => [],
+      },
+    }, () => now);
+    runtime.saveSettings({ ...runtime.getSettings(), monitoring: { ...runtime.getSettings().monitoring, enabled: true, allowDownloads: true } });
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    await runtime.poll();
+    const payload = runtime.store.getObservation('sonarr')?.payload as { targets: Array<{ key: string }> };
+    const target = payload.targets[0]!;
+    runtime.store.setAutomationAttempt(target.key, { lastAttempt: now - 60_000, failCount: 5, deadline: now + 3_600_000, graceUntil: 0 });
+    await expect(runtime.runAutomation()).resolves.toMatchObject({ ran: false, reason: 'no-actionable-target' });
+    expect(runtime.store.getAutomationAttempt(target.key)).toMatchObject({ failCount: 0, deadline: 0 });
+  });
+  it('clears a pending zero-count attempt when the target is no longer due', async () => {
+    const now = Date.parse('2026-11-24T12:00:00Z');
+    const { app, runtime } = await fixture({
+      sonarr: {
+        getSeries: async () => [{ id: 4, tvdbId: 40, title: 'Show 4', titleSlug: 'show-4', seriesType: 'standard', monitored: true, seasons: [], alternateTitles: [] }],
+        getEpisodes: async id => [{ id: 41, seriesId: id, seasonNumber: 1, episodeNumber: 1, absoluteEpisodeNumber: 1, title: 'Episode 1', airDate: '2026-11-27', airDateUtc: '2026-11-27T12:00:00Z', finaleType: null, monitored: true, hasFile: false }],
+        getQueue: async () => [],
+      },
+    }, () => now);
+    runtime.saveSettings({ ...runtime.getSettings(), monitoring: { ...runtime.getSettings().monitoring, enabled: true, allowDownloads: true } });
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    await runtime.poll();
+    const payload = runtime.store.getObservation('sonarr')?.payload as { targets: Array<{ key: string }> };
+    const target = payload.targets[0]!;
+    runtime.store.setAutomationAttempt(target.key, { lastAttempt: now, failCount: 0, deadline: now + 30 * 60_000, graceUntil: 0, physicalKey: 'pending-search' });
+    await expect(runtime.runAutomation()).resolves.toMatchObject({ ran: false, reason: 'no-actionable-target' });
+    expect(runtime.store.getAutomationAttempt(target.key)).toMatchObject({ failCount: 0, deadline: 0, physicalKey: null });
+  });
+  it('keeps an automation retry streak when the provider observation fails', async () => {
+    const now = Date.parse('2026-11-24T12:00:00Z');
+    let offline = false;
+    const { app, runtime } = await fixture({
+      sonarr: {
+        getSeries: async () => { if (offline) throw new Error('offline'); return [{ id: 4, tvdbId: 40, title: 'Show 4', titleSlug: 'show-4', seriesType: 'standard', monitored: true, seasons: [], alternateTitles: [] }]; },
+        getEpisodes: async id => [{ id: 41, seriesId: id, seasonNumber: 1, episodeNumber: 1, absoluteEpisodeNumber: 1, title: 'Episode 1', airDate: '2026-11-27', airDateUtc: '2026-11-27T12:00:00Z', finaleType: null, monitored: true, hasFile: false }],
+        getQueue: async () => [],
+      },
+    }, () => now);
+    runtime.saveSettings({ ...runtime.getSettings(), monitoring: { ...runtime.getSettings().monitoring, enabled: true, allowDownloads: true } });
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    await runtime.poll();
+    const payload = runtime.store.getObservation('sonarr')?.payload as { targets: Array<{ key: string }> };
+    const target = payload.targets[0]!;
+    runtime.store.setAutomationAttempt(target.key, { lastAttempt: now - 60_000, failCount: 5, deadline: now + 3_600_000, graceUntil: 0 });
+    offline = true;
+    await expect(runtime.runAutomation()).resolves.toMatchObject({ ran: false });
+    expect(runtime.store.getAutomationAttempt(target.key)).toMatchObject({ failCount: 5, deadline: now + 3_600_000 });
+  });
+  it('keeps an automation retry streak when one series read fails', async () => {
+    const now = Date.parse('2026-11-24T12:00:00Z');
+    let episodesOffline = false;
+    const { app, runtime } = await fixture({
+      sonarr: {
+        getSeries: async () => [{ id: 4, tvdbId: 40, title: 'Show 4', titleSlug: 'show-4', seriesType: 'standard', monitored: true, seasons: [], alternateTitles: [] }],
+        getEpisodes: async id => { if (episodesOffline) throw new Error('episodes offline'); return [{ id: 41, seriesId: id, seasonNumber: 1, episodeNumber: 1, absoluteEpisodeNumber: 1, title: 'Episode 1', airDate: '2026-11-27', airDateUtc: '2026-11-27T12:00:00Z', finaleType: null, monitored: true, hasFile: false }]; },
+        getQueue: async () => [],
+      },
+    }, () => now);
+    runtime.saveSettings({ ...runtime.getSettings(), monitoring: { ...runtime.getSettings().monitoring, enabled: true, allowDownloads: true } });
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    await runtime.poll();
+    const payload = runtime.store.getObservation('sonarr')?.payload as { targets: Array<{ key: string }> };
+    const target = payload.targets[0]!;
+    runtime.store.setAutomationAttempt(target.key, { lastAttempt: now - 60_000, failCount: 5, deadline: now + 3_600_000, graceUntil: 0 });
+    episodesOffline = true;
+    await expect(runtime.runAutomation()).resolves.toMatchObject({ ran: false });
+    expect(runtime.store.getAutomationAttempt(target.key)).toMatchObject({ failCount: 5, deadline: now + 3_600_000 });
+  });
+  it('keeps an automation retry streak when the Arr source changes', async () => {
+    const now = Date.parse('2026-11-24T12:00:00Z');
+    const { app, runtime } = await fixture({
+      sonarr: {
+        getSeries: async () => [{ id: 4, tvdbId: 40, title: 'Show 4', titleSlug: 'show-4', seriesType: 'standard', monitored: true, seasons: [], alternateTitles: [] }],
+        getEpisodes: async id => [{ id: 41, seriesId: id, seasonNumber: 1, episodeNumber: 1, absoluteEpisodeNumber: 1, title: 'Episode 1', airDate: '2026-11-27', airDateUtc: '2026-11-27T12:00:00Z', finaleType: null, monitored: true, hasFile: false }],
+        getQueue: async () => [],
+      },
+    }, () => now);
+    runtime.saveSettings({ ...runtime.getSettings(), monitoring: { ...runtime.getSettings().monitoring, enabled: true, allowDownloads: true } });
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    await runtime.poll();
+    const payload = runtime.store.getObservation('sonarr')?.payload as { targets: Array<{ key: string }> };
+    const target = payload.targets[0]!;
+    runtime.store.setAutomationAttempt(target.key, { lastAttempt: now - 60_000, failCount: 5, deadline: now + 3_600_000, graceUntil: 0 });
+    const settings = runtime.getSettings();
+    runtime.saveSettings({ ...settings, integrations: { ...settings.integrations, sonarr: { url: 'http://sonarr-b.test', apiKey: 'private-sonarr-b' } } });
+    await expect(runtime.runAutomation()).resolves.toMatchObject({ ran: false });
+    expect(runtime.store.getAutomationAttempt(target.key)).toMatchObject({ failCount: 5, deadline: now + 3_600_000 });
+  });
+  it('does not clear a present target from another Arr source', async () => {
+    const now = Date.parse('2026-11-24T12:00:00Z');
+    const { app, runtime } = await fixture({
+      sonarr: {
+        getSeries: async () => [{ id: 4, tvdbId: 40, title: 'Show 4', titleSlug: 'show-4', seriesType: 'standard', monitored: true, seasons: [], alternateTitles: [] }],
+        getEpisodes: async id => [{ id: 41, seriesId: id, seasonNumber: 1, episodeNumber: 1, absoluteEpisodeNumber: 1, title: 'Episode 1', airDate: '2026-11-27', airDateUtc: '2026-11-27T12:00:00Z', finaleType: null, monitored: true, hasFile: false }],
+        getQueue: async () => [],
+      },
+    }, () => now);
+    runtime.saveSettings({ ...runtime.getSettings(), monitoring: { ...runtime.getSettings().monitoring, enabled: true, allowDownloads: true } });
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    await runtime.poll();
+    const payload = runtime.store.getObservation('sonarr')?.payload as { targets: Array<{ key: string }> };
+    const target = payload.targets[0]!;
+    runtime.store.setAutomationAttempt(target.key, { lastAttempt: now - 60_000, failCount: 5, deadline: now + 3_600_000, graceUntil: 0 });
+    const settings = runtime.getSettings();
+    runtime.saveSettings({ ...settings, integrations: { ...settings.integrations, sonarr: { url: 'http://sonarr-b.test', apiKey: 'private-sonarr-b' } } });
+    const owner = runtime.store.newOwner();
+    runtime.store.acquireLease('automation-pass', owner, now, 900_000);
+    const snapshot = { observedAt: now, sonarr: { ...payload, targets: [target] }, radarr: { known: false, observedAt: now, targets: [], queue: [], diagnostics: { unidentifiedQueueRows: 0 } }, targets: [target] };
+    await expect((runtime as any).runAutomationWork(snapshot, new AbortController(), owner, new Set())).resolves.toMatchObject({ ran: false, reason: 'no-actionable-target' });
+    expect(runtime.store.getAutomationAttempt(target.key)).toMatchObject({ failCount: 5, deadline: now + 3_600_000 });
+  });
+  it('clears an automation retry streak when the same Arr source confirms removal', async () => {
+    const now = Date.parse('2026-11-24T12:00:00Z');
+    let removed = false;
+    const { app, runtime } = await fixture({
+      sonarr: {
+        getSeries: async () => removed ? [] : [{ id: 4, tvdbId: 40, title: 'Show 4', titleSlug: 'show-4', seriesType: 'standard', monitored: true, seasons: [], alternateTitles: [] }],
+        getEpisodes: async id => [{ id: 41, seriesId: id, seasonNumber: 1, episodeNumber: 1, absoluteEpisodeNumber: 1, title: 'Episode 1', airDate: '2026-11-27', airDateUtc: '2026-11-27T12:00:00Z', finaleType: null, monitored: true, hasFile: false }],
+        getQueue: async () => [],
+      },
+    }, () => now);
+    runtime.saveSettings({ ...runtime.getSettings(), monitoring: { ...runtime.getSettings().monitoring, enabled: true, allowDownloads: true } });
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    await runtime.poll();
+    const payload = runtime.store.getObservation('sonarr')?.payload as { targets: Array<{ key: string }> };
+    const target = payload.targets[0]!;
+    runtime.store.setAutomationAttempt(target.key, { lastAttempt: now - 60_000, failCount: 5, deadline: now + 3_600_000, graceUntil: 0 });
+    removed = true;
+    await expect(runtime.runAutomation()).resolves.toMatchObject({ ran: false, reason: 'no-actionable-target' });
+    expect(runtime.store.getAutomationAttempt(target.key)).toMatchObject({ failCount: 0, deadline: 0 });
+  });
+  it('clears an automation retry streak before a provider cooldown gate', async () => {
+    const now = Date.parse('2026-11-24T12:00:00Z');
+    const { app, runtime } = await fixture({
+      sonarr: {
+        getSeries: async () => [{ id: 4, tvdbId: 40, title: 'Show 4', titleSlug: 'show-4', seriesType: 'standard', monitored: true, seasons: [], alternateTitles: [] }],
+        getEpisodes: async id => [{ id: 41, seriesId: id, seasonNumber: 1, episodeNumber: 1, absoluteEpisodeNumber: 1, title: 'Episode 1', airDate: '2026-11-27', airDateUtc: '2026-11-27T12:00:00Z', finaleType: null, monitored: true, hasFile: false }],
+        getQueue: async () => [],
+      },
+    }, () => now);
+    runtime.saveSettings({ ...runtime.getSettings(), monitoring: { ...runtime.getSettings().monitoring, enabled: true, allowDownloads: true } });
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    await runtime.poll();
+    const payload = runtime.store.getObservation('sonarr')?.payload as { targets: Array<{ key: string }> };
+    const target = payload.targets[0]!;
+    runtime.store.setAutomationAttempt(target.key, { lastAttempt: now - 60_000, failCount: 5, deadline: now + 3_600_000, graceUntil: 0 });
+    runtime.store.setProviderDeadline('prowlarr', now + 60_000);
+    await expect(runtime.runAutomation()).resolves.toMatchObject({ ran: false, reason: 'provider-cooldown' });
+    expect(runtime.store.getAutomationAttempt(target.key)).toMatchObject({ failCount: 0, deadline: 0 });
+  });
+  it.each(['title-offset','title-offset-reset','delay-changed','delay-changed-early','early-first-transient','early-second-transient','early-cooldown','early-retry-cooldown','early-429','queue-cooldown','journal-stale-once','post-journal-stale-once','post-journal-stale-tail-once','route','route-during-arr','new-queue','late-queue','stale-observation','stale-once','stale-queue','stale-settings','retry-settings','arr-transient','episode-transient','queue-transient','arr-exhausted','routing-transient','routing-exhausted','routing-429','arr-429','same-plan-tail','tail-transient-exhausted','external-tail','identity-mismatch-same-title','grab-429','dry-run','journal-stale','post-journal-stale','post-journal-stale-tail'] as const)('fences automatic sending at the %s boundary', async mode => {
     let calls=0,lists=0,scopeReads=0,queueReads=0,runtimeRef:SearchRuntime|undefined,grabs=0,queued=false,categoryChanged=false;
     const grabbedGuids:string[]=[];
     let now = Date.now();
@@ -779,7 +991,7 @@ describe('search-first HTTP contract', () => {
         if(mode==='route-during-arr'&&categoryChanged)return [{id:7,name:'TV',protocol:'torrent',enable:true,supportsCategories:true,categories:[{clientCategory:'changed',categories:[5000]}]}];
         return [{id:7,name:'TV',protocol:'torrent',enable:true,supportsCategories:true,categories:[]}];
       },grab:async grabbed=>{grabs++;grabbedGuids.push(grabbed.guid);if(mode==='grab-429')throw new ApiError(429,'http://indexer.test/api/v1/indexer/grab','rate limited',37);if(tail)queued=true;}},
-       sonarr:{getSeries:async()=>{if(calls>=2){scopeReads++;if(mode==='new-queue'&&scopeReads===1)queued=true;if(mode==='retry-settings'&&scopeReads===2)runtimeRef!.saveSettings({...runtimeRef!.getSettings(),safety:{dryRun:true}});if(mode==='arr-exhausted'||(mode==='tail-transient-exhausted'&&grabs>0)||(scopeReads===1&&mode==='arr-transient'))throw new ApiError(0,'http://sonarr.test','private');if(scopeReads===1&&mode==='arr-429')throw new ApiError(429,'http://sonarr.test','private',37);}return [{id:4,tvdbId:40,title:'Show 4',titleSlug:'show-4',seriesType:'standard',monitored:true,seasons:[],alternateTitles:[]}];},getEpisodes:async id=>{if(mode==='episode-transient'&&scopeReads===1)throw new ApiError(503,'http://sonarr.test','private');return (tail?[1,2]:[1]).map(n=>({id:40+n,seriesId:id,seasonNumber:n,episodeNumber:n,absoluteEpisodeNumber:n,title:'Episode',airDate:airDateUtc?.slice(0,10)??'2020-01-01',airDateUtc,finaleType:null,monitored:true,hasFile:false}));},getQueue:async()=>{if(calls>=2)queueReads++;if(mode==='queue-transient'&&queueReads===2)throw new ApiError(0,'http://sonarr.test','private');if(mode==='route-during-arr'&&calls>=2)categoryChanged=true;return queued?[{seriesId:4,status:'downloading',downloadId:mode==='same-plan-tail'||mode==='post-journal-stale-tail'||mode==='post-journal-stale-tail-once'?release.infoHash:mode==='identity-mismatch-same-title'?'c'.repeat(40):'d'.repeat(40),...(mode==='identity-mismatch-same-title'?{title:release.title}:{})}]:[];}},
+       sonarr:{getSeries:async()=>{if(calls>=2){scopeReads++;if(mode==='new-queue'&&scopeReads===1)queued=true;if(mode==='retry-settings'&&scopeReads===2)runtimeRef!.saveSettings({...runtimeRef!.getSettings(),safety:{dryRun:true}});if(mode==='arr-exhausted'||(mode==='tail-transient-exhausted'&&grabs>0)||(scopeReads===1&&mode==='arr-transient'))throw new ApiError(0,'http://sonarr.test','private');if(scopeReads===1&&mode==='arr-429')throw new ApiError(429,'http://sonarr.test','private',37);}return [{id:4,tvdbId:40,title:'Show 4',titleSlug:'show-4',seriesType:'standard',monitored:true,seasons:[],alternateTitles:[]}];},getEpisodes:async id=>{if(mode==='episode-transient'&&scopeReads===1)throw new ApiError(503,'http://sonarr.test','private');return (tail?[1,2]:[1]).map(n=>({id:40+n,seriesId:id,seasonNumber:n,episodeNumber:n,absoluteEpisodeNumber:n,title:'Episode',airDate:airDateUtc?.slice(0,10)??'2020-01-01',airDateUtc,finaleType:null,monitored:true,hasFile:false}));},getQueue:async()=>{if(calls>=2)queueReads++;if(mode==='queue-transient'&&queueReads===2)throw new ApiError(0,'http://sonarr.test','private');if(mode==='queue-cooldown'&&calls>=1)runtimeRef!.store.setProviderDeadline('sonarr',now+37_000);if(mode==='route-during-arr'&&calls>=2)categoryChanged=true;return queued?[{seriesId:4,status:'downloading',downloadId:mode==='same-plan-tail'||mode==='post-journal-stale-tail'||mode==='post-journal-stale-tail-once'?release.infoHash:mode==='identity-mismatch-same-title'?'c'.repeat(40):'d'.repeat(40),...(mode==='identity-mismatch-same-title'?{title:release.title}:{})}]:[];}},
     },()=>now);
     runtimeRef=runtime;
     if(mode==='journal-stale'||mode==='journal-stale-once') {
@@ -813,6 +1025,11 @@ describe('search-first HTTP contract', () => {
         now++;
       }
       expect(calls).toBe(0);
+      if (mode === 'queue-cooldown') {
+        const payload = runtime.store.getObservation('sonarr')?.payload as { targets: Array<{ key: string }> };
+        const target = payload.targets[0]!;
+        runtime.store.setAutomationAttempt(target.key, { lastAttempt: now - 60_000, failCount: 2, deadline: now, graceUntil: 0 });
+      }
       await expect(runtime.runAutomation()).resolves.toMatchObject({ran:true,reason:mode==='grab-429'?'rejected':'matched'});
       const search=await runtime.getSearch(runtime.activity().items[0]!.searchId);
       if(mode==='route-during-arr') expect(categoryChanged).toBe(true);
@@ -840,6 +1057,12 @@ describe('search-first HTTP contract', () => {
         expect(runtime.store.activeMediaGrace(now).size).toBe(mode==='post-journal-stale'?0:1);
       }
       if(mode==='stale-observation'||mode==='arr-exhausted'||mode==='routing-exhausted') expect(search?.receipts?.[0]?.message).toMatch(/temporarily unavailable/i);
+      if(mode==='arr-exhausted'||mode==='routing-exhausted') expect(runtimeRef!.store.automationAttempts()).toEqual([expect.objectContaining({failCount:1})]);
+      if(mode==='queue-cooldown') {
+        expect(search?.receipts?.[0]).toMatchObject({ retryable: true });
+        expect(search?.receipts?.[0]?.message).toMatch(/Provider cooldown/i);
+        expect(runtimeRef!.store.automationAttempts()).toEqual([expect.objectContaining({ failCount: 3, deadline: now + 180 * 60_000 })]);
+      }
       if(mode==='routing-429'){expect(runtime.store.getProviderDeadline('prowlarr')).toBe(now+37_000);expect(runtime.store.getProviderDeadline('sonarr')).toBeNull();}
       if(mode==='arr-429'){expect(runtime.store.getProviderDeadline('sonarr')).toBe(now+37_000);expect(runtime.store.getProviderDeadline('prowlarr')).toBeNull();}
       if(['stale-once','stale-queue','retry-settings','arr-transient','episode-transient','queue-transient','arr-exhausted','routing-transient','routing-exhausted'].includes(mode))expect(scopeReads).toBe(2);
@@ -1309,7 +1532,7 @@ describe('search-first HTTP contract', () => {
   });
   it('uses v2 settings with optional Arr and omits all legacy mutation routes', async () => {
     const { app, grabs } = await fixture();
-    expect((await app.inject('/api/settings')).json()).toMatchObject({ settings: { version: 5, monitoring: { allowDownloads: false } }, status: { ready: true } });
+    expect((await app.inject('/api/settings')).json()).toMatchObject({ settings: { version: 6, monitoring: { allowDownloads: false } }, status: { ready: true } });
     expect((await app.inject({ method: 'POST', url: '/cycle' })).statusCode).toBe(404);
     expect((await app.inject({ method: 'POST', url: '/api/operations/work/action', payload: { action: 'reset' } })).statusCode).toBe(404);
     expect(grabs()).toBe(0);

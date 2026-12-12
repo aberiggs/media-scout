@@ -190,8 +190,10 @@ earlier grabs in the same set do not veto later releases; unidentified new queue
 coverage can stop the tail. A submitted or possibly submitted request applies
 persisted media-level grace to the show or movie, including newly due episodes.
 The default is 30 minutes (`queueGraceMinutes`); reopening work requires fresh Arr
-observations. Definite rejection without an earlier send applies failure backoff;
-search-only outcomes use the ordinary target retry deadline. Recovery never
+observations. Failed, interrupted, rejected, and no-match automation outcomes share
+the target retry backoff, from the configured initial interval (default 30 minutes)
+up to the configured maximum (default 1 day), then once per maximum. A timing shift
+that makes the target not due again clears the counter. Recovery never
 replays the previous POST or its unsent tail. Retrying later against fresh Arr
 state still carries some duplicate risk. A submitted receipt is not verified import.
 

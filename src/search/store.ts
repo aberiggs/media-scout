@@ -38,7 +38,7 @@ export interface SearchWork { searchId: string; prompt: string; source: 'manual'
 export interface CandidateRecord { searchId: string; candidateId: string; safe: unknown; privateData: unknown; expiresAt: number }
 export interface AiringOffset { titleId: string; title: string; hoursEarly: number }
 export interface ExecutionChild { candidateId: string; physicalKey: string; title?: string; state: 'prepared'|'sending'|'submitted'|'rejected'|'uncertain'|'not-attempted'|'dry-run'; effectiveCategory?:string|null; categoryRouting?:'direct'|'configured-mapping'|'default-category'; categoryNote?:string; releaseCategoryIds?:number[]; message?: string }
-export interface ExecutionRecord { id:string; key:string; hash:string; searchId:string; planId:string; version:number; outcome:string; owner:string; leaseUntil:number; children:ExecutionChild[]; receipt:unknown; payload:unknown; updatedAt:number; retryable?:boolean; outcomeAt?:number }
+export interface ExecutionRecord { id:string; key:string; hash:string; searchId:string; planId:string; version:number; outcome:string; owner:string; leaseUntil:number; children:ExecutionChild[]; receipt:unknown; payload:unknown; updatedAt:number; retryable?:boolean; outcomeAt?:number; graceUntil?:number }
 type AutomationGrace = { mediaKey:string; graceUntil:number; passOwner?:string; attempt?:{startedAt:number;targetKeys:string[];failureBackoffMinMs:number;failureBackoffMaxMs:number} };
 type AutomationSendUndo = {
   mediaKey:string; priorGraceUntil:number|undefined; provisionalUntil:number;
@@ -175,6 +175,8 @@ export class SearchStore {
         : (child.state==='prepared'&&['sending','not-attempted','dry-run'].includes(state))||(child.state==='sending'&&['submitted','rejected','uncertain'].includes(state));
       if(!legal||(state==='sending'&&grace?.passOwner&&!this.ownsLease('automation-pass',grace.passOwner,now)))return false;
       prior.children[index]={...child,state,...(message?{message}:{})}; prior.updatedAt=now;
+      if(['submitted','uncertain','rejected','not-attempted','dry-run'].includes(state))prior.outcomeAt=now;
+      if(grace&&['sending','submitted','uncertain'].includes(state))prior.graceUntil=grace.graceUntil;
       this.db.prepare('UPDATE executions SET payload_json=?,updated_at=? WHERE id=?').run(json(prior),now,id);
       if(['rejected','not-attempted','dry-run'].includes(state)) this.db.prepare('DELETE FROM execution_holds WHERE execution_id=? AND physical_key=?').run(id,child.physicalKey);
       if(state==='submitted'||state==='uncertain') this.db.prepare('UPDATE execution_holds SET expires_at=? WHERE execution_id=? AND physical_key=?').run(now+3_600_000,id,child.physicalKey);
@@ -474,7 +476,8 @@ export class SearchStore {
           const searchRetryMs=typeof context.searchRetryMs==='number'?context.searchRetryMs:defaultSettings.monitoring.searchRetryMinutes*60_000;
           const execution=this.executionByKey(`automation:${row.search_id}`);
           const mediaKey=(execution?.payload as {automationMediaKey?:unknown}|null)?.automationMediaKey;
-          const mediaGrace=typeof mediaKey==='string'?this.getMediaGrace(mediaKey,now):null;
+          const recordedGrace=execution?.graceUntil;
+          const mediaGrace=typeof recordedGrace==='number'&&recordedGrace>=outcome.at?recordedGrace:(typeof mediaKey==='string'?this.getMediaGrace(mediaKey,now):null);
           for(const target of targetKeys) {
             const attempt=this.getAutomationAttempt(target), prior=Number(priorFailures[target]??0);
             if(!attempt||attempt.physicalKey!==row.search_id||attempt.failCount!==prior)continue;

@@ -35,6 +35,16 @@ describe('search store persistence and ownership', () => {
     store.close();
     rmSync(directory, { recursive: true, force: true });
   });
+  it('advances the shared retry schedule when expired automation work is recovered', () => {
+    const store = openSearchStore(':memory:');
+    const createdAt = 100, target = 'sonarr:source:4:40:41';
+    store.enqueueSearch({ searchId: 'auto-expired', prompt: 'scheduled', now: createdAt, source: 'automation', context: { targetKeys: [target], retryBackoffMinMs: 30 * 60_000, retryBackoffMaxMs: 1440 * 60_000 } });
+    expect(store.claimAutomationSearchById('auto-expired', 'owner', createdAt, 100)).not.toBeNull();
+    store.setAutomationAttempt(target, { lastAttempt: createdAt, failCount: 1, deadline: createdAt + 30 * 60_000, graceUntil: 0 });
+    expect(store.recoverExpiredSearchWork(201)).toBe(1);
+    expect(store.getAutomationAttempt(target)).toMatchObject({ failCount: 2, deadline: 201 + 60 * 60_000 });
+    store.close();
+  });
   it('keeps a live lease exclusive until expiration', () => {
     const store = openSearchStore(':memory:');
     expect(store.acquireLease('target:t1', 'owner-a', 10, 100)).toBe(true);

@@ -4,20 +4,35 @@ import { SearchRuntime } from '../src/search/runtime';
 import { openSearchStore } from '../src/search/store';
 describe('search-first settings', () => {
   it('defaults to disabled monitoring and no downloads', () => {
-    expect(settingsSchema.parse(defaultSettings)).toMatchObject({ version: 5, safety: { dryRun: true }, monitoring: { enabled: false, allowDownloads: false, airingDelayMinutes: 0, searchRetryMinutes: 30, failureBackoffMinMinutes: 30, failureBackoffMaxMinutes: 1440 }, search: { maxDecisions: 100, maxSearches: 100, deadlineMinutes: 30 } });
+    expect(settingsSchema.parse(defaultSettings)).toMatchObject({ version: 6, safety: { dryRun: true }, monitoring: { enabled: false, allowDownloads: false, airingDelayMinutes: 0, searchRetryMinutes: 30, failureBackoffMinMinutes: 30, failureBackoffMaxMinutes: 1440 }, search: { maxDecisions: 100, maxSearches: 100, deadlineMinutes: 30 } });
     expect(defaultSettings.ai.model).toBe('openai/gpt-6.1-sol');
   });
   it('upgrades the original failure backoff defaults to the shared retry schedule', () => {
-    const legacy = { ...defaultSettings, monitoring: { ...defaultSettings.monitoring, failureBackoffMinMinutes: 5, failureBackoffMaxMinutes: 60 } };
-    expect(migrateSettings(legacy)).toMatchObject({ monitoring: { failureBackoffMinMinutes: 30, failureBackoffMaxMinutes: 1440 } });
-    const custom = { ...defaultSettings, monitoring: { ...defaultSettings.monitoring, failureBackoffMinMinutes: 15, failureBackoffMaxMinutes: 120 } };
-    expect(migrateSettings(custom)).toBe(custom);
+    const legacy = { ...defaultSettings, version: 5, monitoring: { ...defaultSettings.monitoring, failureBackoffMinMinutes: 5, failureBackoffMaxMinutes: 60 } };
+    expect(migrateSettings(legacy)).toMatchObject({ version: 6, monitoring: { failureBackoffMinMinutes: 30, failureBackoffMaxMinutes: 1440 } });
+    const custom = { ...defaultSettings, version: 5, monitoring: { ...defaultSettings.monitoring, failureBackoffMinMinutes: 15, failureBackoffMaxMinutes: 120 } };
+    expect(migrateSettings(custom)).toMatchObject({ version: 6, monitoring: { failureBackoffMinMinutes: 15, failureBackoffMaxMinutes: 120 } });
+    const current = { ...defaultSettings, monitoring: { ...defaultSettings.monitoring, failureBackoffMinMinutes: 5, failureBackoffMaxMinutes: 60 } };
+    expect(migrateSettings(current)).toBe(current);
+  });
+  it('migrates persisted version 5 settings once and preserves explicit current backoff values', async () => {
+    const store = openSearchStore(':memory:');
+    const legacy = { ...defaultSettings, version: 5, monitoring: { ...defaultSettings.monitoring, failureBackoffMinMinutes: 5, failureBackoffMaxMinutes: 60 } };
+    store.setSetting('application-settings', legacy);
+    const runtime = new SearchRuntime({ store });
+    try {
+      expect(runtime.getSettings()).toMatchObject({ version: 6, monitoring: { failureBackoffMinMinutes: 30, failureBackoffMaxMinutes: 1440 } });
+      expect(store.getSetting('application-settings')).toMatchObject({ version: 6, monitoring: { failureBackoffMinMinutes: 30, failureBackoffMaxMinutes: 1440 } });
+      const explicit = { ...runtime.getSettings(), monitoring: { ...runtime.getSettings().monitoring, failureBackoffMinMinutes: 5, failureBackoffMaxMinutes: 60 } };
+      expect(runtime.saveSettings(explicit)).toMatchObject({ ok: true, settings: { monitoring: { failureBackoffMinMinutes: 5, failureBackoffMaxMinutes: 60 } } });
+      expect(runtime.getSettings().monitoring).toMatchObject({ failureBackoffMinMinutes: 5, failureBackoffMaxMinutes: 60 });
+    } finally { await runtime.close(); }
   });
   it('backs off failed and no-match retries from 30 minutes to one day', () => {
     const minutes = [1, 2, 3, 4, 5, 6, 7].map(failCount => retryBackoffMinutes(failCount, defaultSettings));
     expect(minutes).toEqual([30, 60, 180, 360, 720, 1440, 1440]);
   });
-  it('defaults missing v5 concurrency without losing settings and validates the saved bound', () => {
+  it('defaults missing concurrency without losing settings and validates the saved bound', () => {
     const saved = { ...defaultSettings, ai: { ...defaultSettings.ai, model: 'saved-model' }, search: { maxDecisions: 20, maxSearches: 12, deadlineMinutes: 10 } };
     expect(settingsSchema.parse(saved)).toMatchObject({ai:{model:'saved-model'},search:{...saved.search,concurrentSearches:3}});
     for (const concurrentSearches of [0, 11, 1.5]) expect(settingsSchema.safeParse({...saved,search:{...saved.search,concurrentSearches}}).success).toBe(false);

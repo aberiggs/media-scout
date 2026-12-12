@@ -3,7 +3,8 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { SearchStatus } from './contracts';
-import { defaultSettings, settingsSchema } from './settings';
+import { defaultSettings, migrateSettings, settingsSchema } from './settings';
+import { retryBackoffMinutes } from './retry';
 
 export const LEGACY_DATABASE_ERROR = 'Unsupported database format. Set DB_PATH to a new file; the existing database was not modified.';
 const DATABASE_VERSION = 2;
@@ -184,8 +185,13 @@ export class SearchStore {
         this.db.prepare("DELETE FROM grace WHERE kind='media' AND submission_key=?").run(id);
         if(grace.attempt) {
           const attempt=grace.attempt;
-          this.db.prepare('UPDATE automation_attempts SET fail_count=fail_count+1, deadline=?+MIN(?,?*(1 << MIN(20,fail_count))) WHERE last_attempt=? AND target IN (SELECT value FROM json_each(?))')
-            .run(now,attempt.failureBackoffMaxMs,attempt.failureBackoffMinMs,attempt.startedAt,json(attempt.targetKeys));
+          const rows=this.db.prepare('SELECT target, fail_count FROM automation_attempts WHERE last_attempt=? AND target IN (SELECT value FROM json_each(?))').all(attempt.startedAt,json(attempt.targetKeys)) as Array<{target:string;fail_count:number}>;
+          const update=this.db.prepare('UPDATE automation_attempts SET fail_count=?, deadline=? WHERE target=? AND last_attempt=?');
+          for(const row of rows) {
+            const failCount=row.fail_count+1;
+            const minutes=retryBackoffMinutes(failCount,attempt.failureBackoffMinMs/60_000,attempt.failureBackoffMaxMs/60_000);
+            update.run(failCount,now+minutes*60_000,row.target,attempt.startedAt);
+          }
         }
       }
       return true;
@@ -260,7 +266,7 @@ export class SearchStore {
   }
   activeForegroundSearchCount(now:number): number { return (this.db.prepare("SELECT COUNT(*) AS n FROM search_work WHERE source!='automation' AND owner IS NOT NULL AND lease_expires_at>?").get(now) as {n:number}).n; }
   private savedSearchCap():number {
-    return settingsSchema.parse(this.getSetting('application-settings') ?? defaultSettings).search.concurrentSearches;
+    return settingsSchema.parse(migrateSettings(this.getSetting('application-settings') ?? defaultSettings)).search.concurrentSearches;
   }
   hasQueuedForeground(): boolean { return !!this.db.prepare("SELECT 1 FROM search_work w JOIN searches s ON s.id=w.search_id WHERE w.source IN ('manual','acquisition') AND w.owner IS NULL AND s.status='queued' LIMIT 1").get(); }
   ownsSearch(searchId:string,owner:string,now:number):boolean { return !!this.db.prepare('SELECT 1 FROM search_work WHERE search_id=? AND owner=? AND lease_expires_at>?').get(searchId,owner,now); }
@@ -268,12 +274,25 @@ export class SearchStore {
   renewLease(resource:string,owner:string,now:number,ttl:number):boolean { return this.db.prepare('UPDATE leases SET expires_at=? WHERE resource=? AND owner=? AND expires_at>?').run(now+ttl,resource,owner,now).changes===1; }
   recoverExpiredSearchWork(now:number):number {
     return this.db.transaction(() => {
-      const expired=this.db.prepare("SELECT s.id FROM searches s JOIN search_work w ON w.search_id=s.id WHERE s.status='running' AND w.lease_expires_at<=?").all(now) as Array<{id:string}>;
-      for(const {id} of expired) {
+      const expired=this.db.prepare("SELECT s.id, s.created_at, s.result_json, w.context_json FROM searches s JOIN search_work w ON w.search_id=s.id WHERE s.status='running' AND w.lease_expires_at<=?").all(now) as Array<{id:string;created_at:number;result_json:string|null;context_json:string}>;
+      for(const {id,created_at,result_json,context_json} of expired) {
         const message='Search was interrupted after its worker ownership lease expired.';
         const result={version:1,status:'interrupted',message,counts:{decisions:0,searches:0,candidates:0}};
         this.db.prepare("UPDATE searches SET status='interrupted',finished_at=?,result_json=? WHERE id=? AND status='running'").run(now,json(result),id);
         this.db.prepare("INSERT INTO search_events(search_id,event_json,created_at) VALUES(?,?,?)").run(id,json({type:'error',data:{code:'worker-lease-expired',message}}),now);
+        if(result_json!==null) continue;
+        const context=parse<{targetKeys?:unknown;retryBackoffMinMs?:unknown;retryBackoffMaxMs?:unknown}>(context_json);
+        const targetKeys=Array.isArray(context.targetKeys)?context.targetKeys.filter((key):key is string=>typeof key==='string'):[];
+        if(!targetKeys.length) continue;
+        const minMs=typeof context.retryBackoffMinMs==='number'?context.retryBackoffMinMs:defaultSettings.monitoring.failureBackoffMinMinutes*60_000;
+        const maxMs=typeof context.retryBackoffMaxMs==='number'?context.retryBackoffMaxMs:defaultSettings.monitoring.failureBackoffMaxMinutes*60_000;
+        const rows=this.db.prepare('SELECT target, fail_count FROM automation_attempts WHERE last_attempt=? AND target IN (SELECT value FROM json_each(?))').all(created_at,json(targetKeys)) as Array<{target:string;fail_count:number}>;
+        const update=this.db.prepare('UPDATE automation_attempts SET fail_count=?, deadline=? WHERE target=? AND last_attempt=?');
+        for(const row of rows) {
+          const failCount=row.fail_count+1;
+          const minutes=retryBackoffMinutes(failCount,minMs/60_000,maxMs/60_000);
+          update.run(failCount,now+minutes*60_000,row.target,created_at);
+        }
       }
       this.db.prepare('UPDATE search_work SET owner=NULL,lease_expires_at=NULL WHERE lease_expires_at<=?').run(now);
       return expired.length;

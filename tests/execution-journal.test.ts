@@ -37,6 +37,29 @@ describe('execution journal', () => {
     expect(store.getMediaGrace('sonarr:show', now + 30_000)).not.toBeNull();
     store.close();
   });
+  it('reconciles a retryable stop after reopening the journal', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'execution-retry-reconcile-')), path = join(dir, 'search.db');
+    let store = openSearchStore(path);
+    try {
+      const now = 1_800_000_000_000, searchId = 'auto-search', target = 'sonarr:source:4:40:41';
+      store.enqueueSearch({ searchId, prompt: 'scheduled', now, source: 'automation', context: { targetKeys: [target], priorFailures: { [target]: 1 }, retryBackoffMinMs: 30 * 60_000, retryBackoffMaxMs: 1440 * 60_000 } });
+      store.claimAutomationSearchById(searchId, 'owner', now, 1000);
+      store.setAutomationAttempt(target, { lastAttempt: now, failCount: 1, deadline: now + 30 * 60_000, graceUntil: 0, physicalKey: searchId });
+      store.finishSearch(searchId, 'matched', { version: 1, status: 'matched', counts: { decisions: 0, searches: 0, candidates: 0 } }, now);
+      store.createExecution({ id: 'auto-exec', key: `automation:${searchId}`, hash: 'hash', searchId, planId: 'plan', version: 2, payload: { automationMediaKey: 'sonarr:show' }, children: [{ candidateId: 'c1', physicalKey: 'p1', state: 'prepared' }, { candidateId: 'c2', physicalKey: 'p2', state: 'prepared' }], owner: 'owner', now, leaseUntil: now + 30_000 });
+      expect(store.markExecutionRetryable('auto-exec', 'owner', now, true)).toBe(true);
+      const grace = { mediaKey: 'sonarr:show', graceUntil: now + 30 * 60_000 };
+      expect(store.updateExecutionChild('auto-exec', 'owner', now + 1, 0, 'sending', undefined, grace)).toBe(true);
+      expect(store.updateExecutionChild('auto-exec', 'owner', now + 2, 0, 'submitted', undefined, grace)).toBe(true);
+      store.close();
+      store = openSearchStore(path);
+      expect(store.recoverExecutions(now + 30_000)).toBe(1);
+      expect(store.execution('auto-exec')?.receipt).toMatchObject({ retryable: true });
+      expect(store.reconcileAutomationRetries(now + 30_001)).toBe(1);
+      expect(store.getAutomationAttempt(target)).toMatchObject({ failCount: 2, deadline: now + 60 * 60_000 });
+      expect(store.getMediaGrace('sonarr:show', now + 30_001)).not.toBeNull();
+    } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
   it('retains grace for a possibly accepted send recovered after process restart', () => {
     const dir=mkdtempSync(join(tmpdir(),'execution-recovery-grace-')),path=join(dir,'search.db');
     let store=openSearchStore(path);

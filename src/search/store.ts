@@ -38,7 +38,7 @@ export interface SearchWork { searchId: string; prompt: string; source: 'manual'
 export interface CandidateRecord { searchId: string; candidateId: string; safe: unknown; privateData: unknown; expiresAt: number }
 export interface AiringOffset { titleId: string; title: string; hoursEarly: number }
 export interface ExecutionChild { candidateId: string; physicalKey: string; title?: string; state: 'prepared'|'sending'|'submitted'|'rejected'|'uncertain'|'not-attempted'|'dry-run'; effectiveCategory?:string|null; categoryRouting?:'direct'|'configured-mapping'|'default-category'; categoryNote?:string; releaseCategoryIds?:number[]; message?: string }
-export interface ExecutionRecord { id:string; key:string; hash:string; searchId:string; planId:string; version:number; outcome:string; owner:string; leaseUntil:number; children:ExecutionChild[]; receipt:unknown; payload:unknown; updatedAt:number; retryable?:boolean }
+export interface ExecutionRecord { id:string; key:string; hash:string; searchId:string; planId:string; version:number; outcome:string; owner:string; leaseUntil:number; children:ExecutionChild[]; receipt:unknown; payload:unknown; updatedAt:number; retryable?:boolean; outcomeAt?:number }
 type AutomationGrace = { mediaKey:string; graceUntil:number; passOwner?:string; attempt?:{startedAt:number;targetKeys:string[];failureBackoffMinMs:number;failureBackoffMaxMs:number} };
 type AutomationSendUndo = {
   mediaKey:string; priorGraceUntil:number|undefined; provisionalUntil:number;
@@ -197,8 +197,8 @@ export class SearchStore {
       }
       return true;
   }
-  markExecutionRetryable(id:string,owner:string,now:number,retryable:boolean):boolean { return this.db.transaction(()=>{const prior=this.execution(id); if(!prior||prior.owner!==owner||prior.leaseUntil<=now)return false; prior.retryable=retryable; prior.updatedAt=now; this.db.prepare('UPDATE executions SET payload_json=?,updated_at=? WHERE id=?').run(json(prior),now,id); return true; }).immediate(); }
-  finishExecution(id:string,owner:string,now:number,outcome:string,receipt:unknown):boolean { return this.db.transaction(()=>{const prior=this.execution(id); if(!prior||prior.owner!==owner||prior.leaseUntil<=now)return false; prior.outcome=outcome; prior.receipt=receipt; if((receipt as {retryable?:unknown}|null)?.retryable===true)prior.retryable=true; prior.updatedAt=now; const payload=prior.payload as Record<string,unknown>; delete payload.boundReleases; prior.payload=payload; if(typeof payload.confirmationId==='string')this.db.prepare('DELETE FROM execution_preparations WHERE id=?').run(payload.confirmationId); this.db.prepare('UPDATE executions SET outcome=?,payload_json=?,updated_at=? WHERE id=?').run(outcome,json(prior),now,id); if(typeof payload.automationMediaKey==='string')this.alignAutomationHolds(id,payload.automationMediaKey,now); return true; }).immediate(); }
+  markExecutionRetryable(id:string,owner:string,now:number,retryable:boolean):boolean { return this.db.transaction(()=>{const prior=this.execution(id); if(!prior||prior.owner!==owner||prior.leaseUntil<=now)return false; prior.retryable=retryable; if(retryable)prior.outcomeAt=now; prior.updatedAt=now; this.db.prepare('UPDATE executions SET payload_json=?,updated_at=? WHERE id=?').run(json(prior),now,id); return true; }).immediate(); }
+  finishExecution(id:string,owner:string,now:number,outcome:string,receipt:unknown):boolean { return this.db.transaction(()=>{const prior=this.execution(id); if(!prior||prior.owner!==owner||prior.leaseUntil<=now)return false; prior.outcome=outcome; prior.receipt=receipt; prior.outcomeAt=now; if((receipt as {retryable?:unknown}|null)?.retryable===true)prior.retryable=true; prior.updatedAt=now; const payload=prior.payload as Record<string,unknown>; delete payload.boundReleases; prior.payload=payload; if(typeof payload.confirmationId==='string')this.db.prepare('DELETE FROM execution_preparations WHERE id=?').run(payload.confirmationId); this.db.prepare('UPDATE executions SET outcome=?,payload_json=?,updated_at=? WHERE id=?').run(outcome,json(prior),now,id); if(typeof payload.automationMediaKey==='string')this.alignAutomationHolds(id,payload.automationMediaKey,now); return true; }).immediate(); }
   private alignAutomationHolds(executionId:string,key:string,now:number):void {
     const grace=this.db.prepare("SELECT expires_at FROM grace WHERE kind='media' AND identity=? AND submission_key=?").get(key,executionId) as {expires_at:number}|undefined;
     this.db.prepare('UPDATE execution_holds SET expires_at=? WHERE execution_id=?').run(grace?.expires_at??now,executionId);
@@ -447,7 +447,7 @@ export class SearchStore {
       return deferred?{disposition:'retryable',at:deferred.created_at}:{disposition:'pending',at:0};
     }
     if(execution.outcome==='running')return {disposition:'pending',at:0};
-    return {disposition:execution.outcome==='rejected'||(execution.receipt as {retryable?:unknown}|null|undefined)?.retryable===true?'retryable':'non-retryable',at:execution.updatedAt};
+    return {disposition:execution.outcome==='rejected'||(execution.receipt as {retryable?:unknown}|null|undefined)?.retryable===true?'retryable':'non-retryable',at:execution.outcomeAt??execution.updatedAt};
   }
   reconcileAutomationRetries(now:number):number {
     return this.db.transaction(()=>{

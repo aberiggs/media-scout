@@ -151,7 +151,13 @@ export class SearchStore {
   /** Only before calling grab; retain the hold. An orphaned sending intent is still uncertain. */
   resetUnsentAutomationChild(id:string,owner:string,index:number,clock:()=>number,undo:AutomationSendUndo):boolean {
     return this.db.transaction(()=>{
-      if(!this.transitionExecutionChild(id,owner,clock(),index,'prepared',undefined,undefined,true))return false;
+      const now=clock();
+      if(!this.transitionExecutionChild(id,owner,now,index,'prepared',undefined,undefined,true))return false;
+      const current=this.execution(id);
+      if(current) {
+        if(undo.priorGraceUntil===undefined) delete current.graceUntil; else current.graceUntil=undo.priorGraceUntil;
+        this.db.prepare('UPDATE executions SET payload_json=?,updated_at=? WHERE id=?').run(json(current),now,id);
+      }
       if(undo.priorGraceUntil===undefined) {
         this.db.prepare("DELETE FROM grace WHERE kind='media' AND identity=? AND submission_key=? AND expires_at=?").run(undo.mediaKey,id,undo.provisionalUntil);
       } else {

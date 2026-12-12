@@ -9,7 +9,7 @@ Object.defineProperty(globalThis, 'CustomEvent', { configurable: true, value: do
 for (const [name, value] of Object.entries({ window: dom.window, document: dom.window.document, location: dom.window.location, navigator: dom.window.navigator, sessionStorage: dom.window.sessionStorage, HTMLElement: dom.window.HTMLElement, Node: dom.window.Node, MutationObserver: dom.window.MutationObserver, getComputedStyle: dom.window.getComputedStyle.bind(dom.window) })) Object.defineProperty(globalThis, name, { configurable: true, value })
 Object.defineProperty(globalThis, 'IS_REACT_ACT_ENVIRONMENT', { configurable: true, writable: true, value: true })
 Object.defineProperty(globalThis, 'requestAnimationFrame', { configurable: true, value: (callback: FrameRequestCallback) => window.setTimeout(() => callback(0), 0) })
-const { cleanup, fireEvent, render, screen, within, waitFor } = await import('@testing-library/react')
+const { act, cleanup, fireEvent, render, screen, within, waitFor } = await import('@testing-library/react')
 const { default: App } = await import('./App')
 const originalFetch = globalThis.fetch
 const originalCrypto = globalThis.crypto
@@ -1021,6 +1021,32 @@ it('does not pull the operator back after leaving Automation while a manual sear
   resolveSearch(Response.json({ searchId: 's1', status: 'queued' }, { status: 202 }))
   await new Promise(resolve => setTimeout(resolve, 0))
   assert.deepEqual(opened, [])
+})
+
+it('does not navigate when the route changes before a manual search finishes', async () => {
+  const { AutomationPage } = await import('./Activity')
+  const opened: string[] = []
+  let resolveSearch!: (response: Response) => void
+  const pendingSearch = new Promise<Response>(resolve => { resolveSearch = resolve })
+  globalThis.fetch = async input => {
+    const url = String(input)
+    if (url === '/api/v2/automation') return Response.json({ enabled: true, dryRun: true, running: false, providers: [], airingOffsets: [],
+      items: [{ targetId: 'aaaaaaaaaaaaaaaaaaaaaaaa', titleId: 'movie', title: 'Movie', kind: 'movie', status: 'waiting-for-radarr', eligible: false }] })
+    if (url === '/api/v2/automation/targets/aaaaaaaaaaaaaaaaaaaaaaaa/search') return pendingSearch
+    return Response.json({ items: [] })
+  }
+  window.history.replaceState(null, '', '/#automation')
+  render(<AutomationPage settings={defaults} onOpenSearch={id => { opened.push(id) }}/>)
+  await screen.findByText('Waiting for air date or release')
+  fireEvent.click(screen.getByRole('button', { name: /Show 1 title · 1 item/ }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Movie' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Search for Movie now' }))
+  window.location.hash = '#activity'
+  await act(async () => {
+    resolveSearch(Response.json({ searchId: 's1', status: 'queued' }, { status: 202 }))
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  assert.deepEqual(opened, [], 'a nav click before the response wins')
 })
 
 it('groups observations by title and saves or resets Sonarr airing policy without polling', async () => {

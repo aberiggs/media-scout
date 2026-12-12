@@ -121,12 +121,16 @@ export function AutomationPage({ settings, onOpenSearch }: { settings: Settings;
   }
   async function searchItem(item: AutomationItem) {
     if (starting) return
+    const route = location.hash
     setStarting(item.targetId); setError(''); setNotice('')
     try {
       const response = await fetch(`/api/v2/automation/targets/${encodeURIComponent(item.targetId)}/search`, { method: 'POST' })
       const body = await response.json().catch(() => ({})) as { searchId?: unknown; error?: unknown }
       if (!response.ok || typeof body.searchId !== 'string') throw new Error(typeof body.error === 'string' ? body.error : 'The manual search could not start. Check Activity before trying again.')
-      if (mounted.current) onOpenSearch?.(body.searchId)
+      // A nav link changes the hash before App re-renders, so unmount alone does
+      // not mean the operator left on purpose; only open the search if the route
+      // is still the one the request started from.
+      if (mounted.current && location.hash === route) onOpenSearch?.(body.searchId)
     } catch (failure) {
       if (mounted.current) setError(failure instanceof Error ? failure.message : 'The manual search could not start.')
     } finally { if (mounted.current) setStarting(null) }

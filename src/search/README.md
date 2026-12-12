@@ -133,21 +133,24 @@ A useful partial set can be selected with its gaps named. Connected research is
 optional and can happen before, between, or after indexer queries. If no useful
 indexer query is possible, the result should explain why without claiming a search ran.
 A movie prompt uses the title and year when known. Saved automation preferences
-default to blank and are appended only to scheduled searches. Owned, unmonitored,
-queued and not-yet-eligible episodes are not dumped into the prompt. The size limit applies to the rendered
+default to blank and are appended to scheduled searches and to manual searches
+started from an Automation item. Owned, unmonitored, queued and not-yet-eligible
+episodes are not dumped into the prompt. The size limit applies to the rendered
 prompt, and oversized workloads defer whole episodes and rotate by last attempt.
 Unknown inventories are not empty. No additional batch
 API or release-to-episode assignment is involved. The explicit poll endpoint only
 refreshes observations and returns promptly when another pass owns the lease.
 
-**Automation → Items to watch** lists monitored missing targets that are actionable
-now. Targets that are not eligible yet — upcoming, no saved air date, or waiting
-for Radarr — stay under **Waiting for air date or release**, collapsed by default;
-within a partially actionable show they sit behind a waiting disclosure. The
-search action on any item starts a manual, source-`manual` search using the same
+**Automation → Items to watch** lists monitored missing targets other than those
+waiting for an air date or Radarr — for example a queued download, a retry
+cooldown, or an import grace period. Targets that are not eligible yet — upcoming,
+no saved air date, or waiting for Radarr — stay under
+**Waiting for air date or release**, collapsed by default; within a partially
+actionable show they sit behind a waiting disclosure. The search action on any
+item starts a manual, source-`manual` search using the same
 `buildAutomationPrompt` formatting, saved preferences, and title metadata as the
 scheduler. It does not record an automation attempt, change Arr, or make the item
-eligible, so automation remains off for that target.
+eligible, so a not-yet-eligible target stays ineligible for automation.
 `POST /api/v2/automation/targets/:targetId/search` returns
 `{searchId,status:"queued"}` and 404 when the item is no longer in the saved
 watch list, for example because it now has a file, is unmonitored, or the

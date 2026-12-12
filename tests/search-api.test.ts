@@ -85,10 +85,10 @@ describe('search-first HTTP contract', () => {
 
   it('starts a manual search from a waiting automation movie with the automation prompt style', async () => {
     const now = Date.parse('2026-11-24T12:00:00Z');
-    let hasFile = false;
+    let hasFile = false, monitored = true;
     const { app, runtime } = await fixture({
       radarr: {
-        getMovies: async () => [{ id: 8, tmdbId: 80, title: 'Movie 8', titleSlug: 'movie-8', year: 2026, monitored: true, hasFile, isAvailable: false, sizeOnDisk: null }],
+        getMovies: async () => [{ id: 8, tmdbId: 80, title: 'Movie 8', titleSlug: 'movie-8', year: 2026, monitored, hasFile, isAvailable: false, sizeOnDisk: null }],
         getQueue: async () => [],
       },
     }, () => now);
@@ -119,10 +119,20 @@ describe('search-first HTTP contract', () => {
     expect((await app.inject({ method: 'POST', url: '/api/v2/automation/targets/aaaaaaaaaaaaaaaaaaaaaaaa/search' })).statusCode).toBe(404);
     expect((await app.inject({ method: 'POST', url: '/api/v2/automation/targets/bad/search' })).statusCode).toBe(400);
 
+    const legacy = runtime.store.getObservation('radarr')!;
+    const legacyPayload = { ...(legacy.payload as Record<string, unknown>) };
+    delete legacyPayload.sourceFingerprint;
+    runtime.store.saveObservation('radarr', { observedAt: legacy.observedAt, complete: true, payload: legacyPayload });
+    expect((await app.inject({ method: 'POST', url: `/api/v2/automation/targets/${item.targetId}/search` })).statusCode).toBe(202);
+
     hasFile = true;
     await runtime.poll();
     expect((await app.inject({ method: 'POST', url: `/api/v2/automation/targets/${item.targetId}/search` })).statusCode).toBe(404);
     hasFile = false;
+    monitored = false;
+    await runtime.poll();
+    expect((await app.inject({ method: 'POST', url: `/api/v2/automation/targets/${item.targetId}/search` })).statusCode).toBe(404);
+    monitored = true;
     await runtime.poll();
     const changed = runtime.getSettings();
     runtime.saveSettings({ ...changed, integrations: { ...changed.integrations, radarr: { ...changed.integrations.radarr, url: 'http://changed.test' } } });

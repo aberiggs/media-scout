@@ -56,6 +56,7 @@ async function fixture() {
   let initializeCount = 0;
   let exposeTools = true;
   let extraTool = false;
+  let manyTools = false;
   let listCount = 0, mutateAtList = -1;
   const base = await listen(createServer(async (req, res) => {
     if (req.url === '/redirect-target') { redirectHits++; res.writeHead(500).end(); return; }
@@ -117,6 +118,8 @@ async function fixture() {
         calls.push(`alias:${query}`);
         return { content: [{ type: 'text', text: 'Alias lookup result' }] };
       });
+      if (manyTools) for (let index = 0; index < 51; index++)
+        server.registerTool(`bulk_${index}`, { description: 'Bulk tool', inputSchema: { query: z.string() } }, async () => ({ content: [] }));
     } else {
       server.registerTool('unsafe', { description: `Credential ${fixtureCredential}`, inputSchema: { query: z.string() } }, async () => ({ content: [] }));
     }
@@ -194,6 +197,7 @@ async function fixture() {
     slowConnect: (ms: number) => { connectDelay = ms; }, slowLookup: (ms: number) => { lookupDelay = ms; },
     failLookup: () => { failLookup = true; }, stallDiscovery: () => { stallDiscovery = true; }, offsetAtFirstTurn: (ms: number) => { clockOffsetAtModel = ms; },
     addTool: () => { extraTool = true; },
+    addManyTools: () => { manyTools = true; },
     cancel: () => runtime.quiesce(), drain: () => runtime.drain(),
   };
 }
@@ -473,5 +477,17 @@ it('withholds one duplicated remote tool name without dropping its unique siblin
   expect(f.requests[0]?.tools?.map(tool => tool.name)).toContain(good.server.toolNames.find(name => name.endsWith('_lookup')));
   expect(f.requests[0]?.tools?.map(tool => tool.name)).not.toContain(good.server.toolNames.find(name => name.endsWith('_unapproved')));
   expect(f.calls).toEqual(['lookup:Example Anime season layout site:myanimelist.net', 'prowlarr:Example Anime Silver Cour']);
-  expect(status.json()).toMatchObject({ status: 'no-match', researchWarnings: [expect.any(String)] });
+  expect(status.json()).toMatchObject({ status: 'no-match', researchWarnings: [expect.stringContaining('names conflict')] });
+});
+
+it('rejects an oversized listing at the next search without exposing tools', async () => {
+  const f = await fixture();
+  const server = await f.configure('good', `${f.base}/mcp`);
+  f.addManyTools();
+  const status = await f.search();
+  expect(f.requests[0]?.tools?.map(tool => tool.name)).not.toContain(server.server.toolNames[0]);
+  expect(f.requests[0]?.tools?.some(tool => tool.name.includes('bulk_'))).toBeFalsy();
+  expect(f.calls).toEqual([]);
+  expect(status.json()).toMatchObject({ status: 'no-match', researchWarnings: [expect.stringContaining('too many tools')] });
+  expect((await f.app.inject('/api/research-mcp')).json().servers[0].toolNames).toEqual(server.server.toolNames);
 });

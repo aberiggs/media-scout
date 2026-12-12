@@ -83,6 +83,62 @@ describe('search-first HTTP contract', () => {
     expect((await status()).airingOffsets).toEqual([]);
   });
 
+  it('starts a manual search from a waiting automation movie with the automation prompt style', async () => {
+    const now = Date.parse('2026-11-24T12:00:00Z');
+    let hasFile = false, monitored = true;
+    const { app, runtime } = await fixture({
+      radarr: {
+        getMovies: async () => [{ id: 8, tmdbId: 80, title: 'Movie 8', titleSlug: 'movie-8', year: 2026, monitored, hasFile, isAvailable: false, sizeOnDisk: null }],
+        getQueue: async () => [],
+      },
+    }, () => now);
+    const settings = runtime.getSettings();
+    runtime.saveSettings({ ...settings,
+      integrations: { ...settings.integrations, radarr: { url: 'http://radarr.test', apiKey: 'private-radarr' } },
+      ai: { ...settings.ai, preferences: 'Prefer 1080p; never echo private-model' },
+    });
+    await runtime.poll();
+    const item = runtime.automationStatus().items[0]!;
+    expect(item).toMatchObject({ title: 'Movie 8', status: 'waiting-for-radarr', eligible: false });
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    runtime.store.setProviderDeadline('model', Date.now() + 60_000);
+    const started = await app.inject({ method: 'POST', url: `/api/v2/automation/targets/${item.targetId}/search` });
+    expect(started.statusCode, started.body).toBe(202);
+    const { searchId } = started.json() as { searchId: string };
+    const search = await runtime.getSearch(searchId);
+    expect(search).toMatchObject({ source: 'manual', status: 'queued' });
+    expect(search?.prompt).toContain('Find releases for the movie "Movie 8" (2026).');
+    expect(search?.prompt).toContain('Saved automation preferences and requirements:');
+    expect(search?.prompt).toContain('Prefer 1080p; never echo [redacted]');
+    expect(search?.prompt).not.toContain('private-model');
+    expect(runtime.activity().items[0]).toMatchObject({ source: 'manual', kind: 'movie' });
+    expect(runtime.automationStatus().items[0]).toMatchObject({ status: 'waiting-for-radarr', eligible: false });
+    const observed = runtime.store.getObservation('radarr')?.payload as { targets: Array<{ key: string }> } | undefined;
+    expect(runtime.store.getAutomationAttempt(observed!.targets[0]!.key)).toBeNull();
+    expect((await app.inject({ method: 'POST', url: `/api/v2/automation/targets/${item.targetId}/search`, headers: { origin: 'https://remote.example' } })).statusCode).toBe(403);
+    expect((await app.inject({ method: 'POST', url: '/api/v2/automation/targets/aaaaaaaaaaaaaaaaaaaaaaaa/search' })).statusCode).toBe(404);
+    expect((await app.inject({ method: 'POST', url: '/api/v2/automation/targets/bad/search' })).statusCode).toBe(400);
+
+    const legacy = runtime.store.getObservation('radarr')!;
+    const legacyPayload = { ...(legacy.payload as Record<string, unknown>) };
+    delete legacyPayload.sourceFingerprint;
+    runtime.store.saveObservation('radarr', { observedAt: legacy.observedAt, complete: true, payload: legacyPayload });
+    expect((await app.inject({ method: 'POST', url: `/api/v2/automation/targets/${item.targetId}/search` })).statusCode).toBe(202);
+
+    hasFile = true;
+    await runtime.poll();
+    expect((await app.inject({ method: 'POST', url: `/api/v2/automation/targets/${item.targetId}/search` })).statusCode).toBe(404);
+    hasFile = false;
+    monitored = false;
+    await runtime.poll();
+    expect((await app.inject({ method: 'POST', url: `/api/v2/automation/targets/${item.targetId}/search` })).statusCode).toBe(404);
+    monitored = true;
+    await runtime.poll();
+    const changed = runtime.getSettings();
+    runtime.saveSettings({ ...changed, integrations: { ...changed.integrations, radarr: { ...changed.integrations.radarr, url: 'http://changed.test' } } });
+    expect((await app.inject({ method: 'POST', url: `/api/v2/automation/targets/${item.targetId}/search` })).statusCode).toBe(404);
+  });
+
   it('delays every Sonarr episode and composes with a per-show early offset', async () => {
     let now = Date.parse('2026-11-24T12:00:00Z');
     const { app, runtime } = await fixture({

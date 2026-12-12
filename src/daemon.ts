@@ -224,6 +224,23 @@ export async function buildApp(stack: Stack, options: { webRoot?: string } = {})
   });
   app.post('/api/v2/submissions', async (_request, reply) => reply.code(410).send({ error: 'This endpoint was retired; use release-set execution', code: 'submission-route-retired' }));
   app.get('/api/v2/automation', async () => runtime.automationStatus());
+  app.post('/api/v2/automation/targets/:id/search', async (request, reply) => {
+    try {
+      const id = z.string().regex(/^[a-f0-9]{24}$/).parse((request.params as { id: string }).id);
+      return reply.code(202).send(await runtime.startAutomationItemSearch(id));
+    } catch (error) {
+      if (error instanceof z.ZodError) return reply.code(400).send({ code: 'invalid-target', error: 'The automation item identifier is invalid.' });
+      const errors: Record<string, string> = {
+        'automation-target-not-found': 'This item is no longer in the saved watch list. Check Arr now and try again.',
+        'automation-prompt-unavailable': 'Scout could not build the automation prompt for this item. Check Arr now and try again.',
+        'daemon-mcp-unavailable': 'The search service is not ready yet. Try again shortly.',
+        'runtime-closed': 'Media Scout is stopping. Try again after it restarts.',
+      };
+      const code = error instanceof Error && Object.hasOwn(errors, error.message) ? error.message : 'search-unavailable';
+      return reply.code(code === 'automation-target-not-found' ? 404 : code === 'automation-prompt-unavailable' ? 422 : 503)
+        .send({ code, error: errors[code] ?? 'The manual search could not start.' });
+    }
+  });
   app.put('/api/v2/automation/airing-offsets/:id', async (request, reply) => {
     const id = z.string().regex(/^[a-f0-9]{24}$/).parse((request.params as { id: string }).id);
     const { hoursEarly } = airingOffsetSchema.parse(request.body);

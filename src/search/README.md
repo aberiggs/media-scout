@@ -133,14 +133,29 @@ A useful partial set can be selected with its gaps named. Connected research is
 optional and can happen before, between, or after indexer queries. If no useful
 indexer query is possible, the result should explain why without claiming a search ran.
 A movie prompt uses the title and year when known. Saved automation preferences
-default to blank and are appended only to scheduled searches. Owned, unmonitored,
-queued and not-yet-eligible episodes are not dumped into the prompt. The size limit applies to the rendered
+default to blank and are appended to scheduled searches and to manual searches
+started from an Automation item. Owned, unmonitored, queued and not-yet-eligible
+episodes are not dumped into the prompt. The size limit applies to the rendered
 prompt, and oversized workloads defer whole episodes and rotate by last attempt.
 Unknown inventories are not empty. No additional batch
 API or release-to-episode assignment is involved. The explicit poll endpoint only
 refreshes observations and returns promptly when another pass owns the lease.
 
-**Automation → Items to watch** lists monitored missing targets regardless of timing.
+**Automation → Items to watch** lists monitored missing targets other than those
+waiting for an air date or Radarr — for example a queued download, a retry
+cooldown, or an import grace period. Targets that are not eligible yet — upcoming,
+no saved air date, or waiting for Radarr — stay under
+**Waiting for air date or release**, collapsed by default; within a partially
+actionable show they sit behind a waiting disclosure. The search action on any
+item starts a manual, source-`manual` search using the same
+`buildAutomationPrompt` formatting, saved preferences, and title metadata as the
+scheduler. It does not record an automation attempt, change Arr, or make the item
+eligible, so a not-yet-eligible target stays ineligible for automation.
+`POST /api/v2/automation/targets/:targetId/search` returns
+`{searchId,status:"queued"}` and 404 when the item is no longer in the saved
+watch list, for example because it now has a file, is unmonitored, or the
+connection changed.
+
 For a Sonarr show that airs earlier than listed, use the gear next to the show to
 set **Hours early**. `PUT /api/v2/automation/airing-offsets/:titleId` accepts `{"hoursEarly":72}`
 (integer 0–168, with 0 removing the override) and returns refreshed local
@@ -250,7 +265,10 @@ POST/PUT accept `{name,url,enabled,credential?}`. Credentials are stored under
 a separate SQLite key and never returned; they do not modify v5 application
 settings. Connecting trusts the endpoint: all usable tools it exposes are
 available to the model, and arguments can include search context. Tool output is
-untrusted. Enabled connections are attempted in parallel at job start, with
+untrusted. Tool definitions and names are read at job start; additions, removals,
+and changed descriptions are adopted without reconnecting, and the saved
+`toolNames` cache is refreshed after a successful connection. A duplicated tool
+name is skipped with a job warning. Enabled connections are attempted in parallel at job start, with
 up to 25 seconds for connection and discovery and up to 50 seconds per tool
 call. In Settings, **Connect** discovers tools with no separate per-tool approval.
 Use the exact URL from the daemon's network (for example `http://crw:3000/mcp` on

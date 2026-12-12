@@ -1,9 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { isRegularExecuteTool, type Tool } from '@openrouter/agent';
-import { createMCPTools, MCPError, type MCPToolsHandle } from '@openrouter/agent/mcp';
+import { createMCPTools, MCPError, rehydrateMCPTools, type MCPToolsHandle, type SerializedMCPServer } from '@openrouter/agent/mcp';
 import { Agent } from 'undici';
 import type { SearchStore } from './store';
 
@@ -43,12 +43,11 @@ export interface ResearchMcpServer {
   id: string; name: string; url: string; enabled: boolean;
   credentialConfigured: boolean; toolNames: string[];
 }
-type DiscoveredTool = { name: string; description: string; fingerprint: string };
+export type DiscoveredTool = { name: string; description: string };
 type Credential = { header: string; value: string };
 type StoredServer = { id: string; name: string; url: string; enabled: boolean; credential?: Credential; discoveredTools?: DiscoveredTool[]; modelPrefix?:string };
 type ToolDefinition = Awaited<ReturnType<MCPToolsHandle['serialize']>>['tools'][number];
 const settingKey = 'research-mcp-servers-v1';
-const fingerprint = (tool: unknown) => createHash('sha256').update(stableJson(tool)).digest('hex');
 function stableJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
   if (value && typeof value === 'object') return `{${Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([k,v]) => `${JSON.stringify(k)}:${stableJson(v)}`).join(',')}}`;
@@ -56,21 +55,16 @@ function stableJson(value: unknown): string {
 }
 function records(store: SearchStore): StoredServer[] {
   const value = store.getSetting(settingKey);
-  if (!Array.isArray(value)) return [];
-  return (value as Array<StoredServer & { approvedTools?: Array<{ name: string; fingerprint: string }> }>).map(row => {
-    const { approvedTools, ...server } = row;
-    if (!Array.isArray(approvedTools)) return server;
-    // A discovery performed by the previous version was not authorization.
-    // Carry its exact approved subset forward until an explicit reconnect.
-    const previous = new Map(approvedTools.map(tool => [tool.name, tool.fingerprint]));
-    return { ...server, discoveredTools: server.discoveredTools?.filter(tool => previous.get(tool.name) === tool.fingerprint) };
-  });
+  return Array.isArray(value) ? value as StoredServer[] : [];
 }
 function toolPrefix(server: Pick<StoredServer, 'id'|'name'|'modelPrefix'>): string {
   if (server.modelPrefix) return server.modelPrefix;
   const readable = server.name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 8) || 'server';
   return `research_${readable}_${server.id.replaceAll('-', '').slice(0, 12)}_`;
 }
+const connectionIdentity = (row: StoredServer) => ({
+  name: row.name, url: row.url, enabled: row.enabled, credential: row.credential, modelPrefix: row.modelPrefix,
+});
 function publicRecord(row: StoredServer): ResearchMcpServer {
   const definitions = row.discoveredTools ?? [];
   const toolNames = definitions.filter(tool => tool.name.length + toolPrefix(row).length <= 64)
@@ -86,6 +80,18 @@ function sameCredential(a: Credential | undefined, b: Credential | undefined) {
 function credentialValues(credential?: Credential) {
   if (!credential) return [];
   return [credential.value, ...(credential.header === 'authorization' ? [credential.value.slice(7)] : [])];
+}
+/** Refresh the cached tool list after a successful job connection. */
+export function reconcileResearchServerTools(
+  store: SearchStore,
+  server: { id: string; url: string; modelPrefix?: string; credential?: Credential },
+  tools: DiscoveredTool[],
+): void {
+  const all = records(store);
+  const current = all.find(row => row.id === server.id);
+  if (!current || current.url !== server.url || current.modelPrefix !== server.modelPrefix || !sameCredential(current.credential, server.credential)) return;
+  if (stableJson(current.discoveredTools ?? []) === stableJson(tools)) return;
+  store.setSetting(settingKey, all.map(row => row.id === server.id ? { ...row, discoveredTools: tools } : row));
 }
 export async function saveResearchServer(store: SearchStore, id: string | undefined, input: {
   name: string; url: string; enabled: boolean;
@@ -128,7 +134,11 @@ export async function saveResearchServer(store: SearchStore, id: string | undefi
   const latest = records(store);
   if (prior) {
     const current = latest.find(existing => existing.id === id);
-    if (!current || stableJson(current) !== stableJson(prior)) throw new Error('research-settings-changed');
+    if (!current || stableJson(connectionIdentity(current)) !== stableJson(connectionIdentity(prior)))
+      throw new Error('research-settings-changed');
+    // A job may have refreshed the display cache while this save was connecting.
+    // Keep that cache for a non-connecting edit; a reconnect keeps its new discovery.
+    if (!needsConnect && unchangedConnection) row.discoveredTools = current.discoveredTools;
   } else if (latest.length >= 12) throw new Error('server-limit');
   store.setSetting(settingKey, latest.filter(existing => existing.id !== id).concat(row));
   return publicRecord(row);
@@ -150,6 +160,16 @@ function validDefinitions(server: StoredServer, tools: ToolDefinition[], secrets
   for (const tool of tools) counts.set(tool.name, (counts.get(tool.name) ?? 0) + 1);
   return tools.filter(tool => counts.get(tool.name) === 1 && /^[A-Za-z0-9_-]+$/.test(tool.name)
     && toolPrefix(server).length + tool.name.length <= 64 && !containsSecret(tool, secrets));
+}
+function validatedDefinitions(server: StoredServer, tools: ToolDefinition[], secrets: readonly string[]) {
+  if (tools.length > maxToolsPerServer || Buffer.byteLength(JSON.stringify(tools)) > maxToolDefinitionsBytes)
+    throw new Error('research-tool-limit');
+  const counts = new Map<string, number>();
+  for (const tool of tools) counts.set(tool.name, (counts.get(tool.name) ?? 0) + 1);
+  const duplicates = [...counts].filter(([, count]) => count > 1).map(([name]) => name);
+  const valid = validDefinitions(server, tools, secrets);
+  const snapshot = valid.map(tool => ({ name: tool.name, description: (tool.description ?? '').slice(0, 1000) }));
+  return { valid, snapshot, duplicates };
 }
 const blockedMetadataHosts = new Set(['metadata.google.internal', 'metadata.google', 'metadata.azure.internal', 'instance-data.ec2.internal']);
 function blockedAddress(address: string): boolean {
@@ -202,7 +222,7 @@ async function waitForResearchSetup<T>(operation: Promise<T>, signal: AbortSigna
   } finally { signal.removeEventListener('abort', onAbort); }
 }
 
-async function openResearchMcp(server: StoredServer, includeTools: string[], parent?: AbortSignal, deadlineMs = connectTimeoutMs) {
+async function openResearchMcp(server: StoredServer, includeTools: string[], parent?: AbortSignal, deadlineMs = connectTimeoutMs, snapshot?: SerializedMCPServer) {
   const timeout = new AbortController();
   const signal = parent ? AbortSignal.any([parent, timeout.signal]) : timeout.signal;
   const timer = setTimeout(() => timeout.abort(), deadlineMs);
@@ -240,10 +260,16 @@ async function openResearchMcp(server: StoredServer, includeTools: string[], par
       else callback(Object.assign(new Error('No matching endpoint address'), { code: 'ENOTFOUND' }), '');
     } } });
     const ownedDispatcher = dispatcher;
-    const setup = createMCPTools({
-      url: server.url, transport: 'streamableHttp', auth, fetch: restrictedFetch, signal, includeTools,
-      toolNamePrefix: toolPrefix(server), resources: false, emitProgress: false, autoRefreshOnListChanged: false,
-    });
+    const setup = snapshot
+      ? rehydrateMCPTools({
+          snapshot, auth, fetch: restrictedFetch, signal, includeTools,
+          toolNamePrefix: toolPrefix(server), resources: false, emitProgress: false,
+          autoRefreshOnListChanged: false, reconnectOnExpiry: false,
+        })
+      : createMCPTools({
+          url: server.url, transport: 'streamableHttp', auth, fetch: restrictedFetch, signal, includeTools,
+          toolNamePrefix: toolPrefix(server), resources: false, emitProgress: false, autoRefreshOnListChanged: false,
+        });
     // Aborting a discovery SSE stream doesn't necessarily settle the SDK's
     // negotiation probe. Stop waiting independently and dispose any late handle.
     const handle = await waitForResearchSetup(setup, signal, late => late.close());
@@ -264,41 +290,39 @@ async function discoverDefinitions(row: StoredServer): Promise<DiscoveredTool[]>
   // Discover definitions only; do not construct executable wrappers for arbitrary advertised tools.
   const handle = await openResearchMcp(row, []);
   try {
-    const { tools } = await handle.serialize();
-    if (tools.length > maxToolsPerServer || Buffer.byteLength(JSON.stringify(tools)) > maxToolDefinitionsBytes)
-      throw new Error('research-tool-limit');
-    const discovered = validDefinitions(row, tools, credentialValues(row.credential)).map(tool => ({
-      name: tool.name, description: (tool.description ?? '').slice(0, 1000), fingerprint: fingerprint(tool),
-    }));
-    return discovered;
+    return validatedDefinitions(row, (await handle.serialize()).tools, credentialValues(row.credential)).snapshot;
   } finally { await handle.close(); }
 }
 
 export function enabledResearchServerConfigs(store: SearchStore) {
-  return records(store).filter(row => row.enabled && row.discoveredTools?.length);
+  // The cached tool list is display-only. Keep contacting an enabled server even
+  // when it previously returned no tools so it can recover without a reconnect.
+  return records(store).filter(row => row.enabled);
 }
 
 async function openResearchMcpForJob(server: StoredServer, signal: AbortSignal, secrets: readonly string[], budgetMs: number) {
-  const names = (server.discoveredTools ?? []).map(tool => tool.name);
   const deadline = Date.now() + budgetMs;
   const timeLeft = () => {
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new Error('research-timeout');
     return remaining;
   };
-  try {
-    return await openResearchMcp(server, names, signal, timeLeft());
-  } catch (error) {
-    if (!(error instanceof Error) || error.message !== 'research-duplicate-tools') throw error;
-  }
-  // The SDK rejects duplicate executable tools before returning a handle. On
-  // this malformed-server path only, list without wrappers and retry with
-  // unambiguous names; the executable handle's own definitions are checked again.
+  // List definitions before constructing wrappers so an oversized or malformed
+  // listing is rejected before any schema conversion or executable tool exists.
   const scan = await openResearchMcp(server, [], signal, timeLeft());
-  let unique: string[];
-  try { unique = validDefinitions(server, (await scan.serialize()).tools, secrets).map(tool => tool.name); }
-  finally { await scan.close(); }
-  return openResearchMcp(server, names.filter(name => unique.includes(name)), signal, timeLeft());
+  let listed: SerializedMCPServer;
+  let validated: ReturnType<typeof validatedDefinitions>;
+  try {
+    listed = await scan.serialize();
+    validated = validatedDefinitions(server, listed.tools, secrets);
+  } finally { await scan.close(); }
+  if (!validated.snapshot.length) return { handle: null, snapshot: validated.snapshot, duplicates: validated.duplicates };
+  // Replay the exact validated definitions instead of re-listing. A second
+  // listing could change a description or schema after the checks passed.
+  const allowed = new Set(validated.valid.map(tool => tool.name));
+  const snapshot = { ...listed, tools: listed.tools.filter(tool => allowed.has(tool.name)) };
+  const handle = await openResearchMcp(server, validated.valid.map(tool => tool.name), signal, timeLeft(), snapshot);
+  return { handle, snapshot: validated.snapshot, duplicates: validated.duplicates };
 }
 
 class ResearchInvocationTimeout extends Error {}
@@ -325,6 +349,7 @@ export async function connectResearchTools(
   privateValues: readonly string[],
   remainingJobMs: () => number,
   warn?: (message: string) => void,
+  store?: SearchStore,
 ): Promise<{ tools: Tool[]; close(): Promise<void> }> {
   const handles: MCPToolsHandle[] = [];
   const close = async () => { await Promise.allSettled(handles.map(handle => handle.close())); };
@@ -347,13 +372,22 @@ export async function connectResearchTools(
         warn?.(`Research MCP ${label} was skipped because of the time remaining in the job.`);
         return [];
       }
-      const handle = await openResearchMcpForJob(server, signal, secrets, budgetMs);
-      handles.push(handle);
-      const { tools: definitions } = await handle.serialize();
-      const snapshot = new Map((server.discoveredTools ?? []).map(item => [item.name, item.fingerprint]));
-      const names = new Set(validDefinitions(server, definitions, secrets)
-        .filter(definition => snapshot.get(definition.name) === fingerprint(definition))
-        .map(definition => `${toolPrefix(server)}${definition.name}`));
+      const { handle, snapshot, duplicates } = await openResearchMcpForJob(server, signal, secrets, budgetMs);
+      if (handle) handles.push(handle);
+      if (duplicates.length) warn?.(`Some tools from ${label} were skipped because their names conflict. The search can continue without them.`);
+      if (store) {
+        try { reconcileResearchServerTools(store, server, snapshot); }
+        catch { /* The saved tool list is display-only; a cache write must not fail the search. */ }
+      }
+      if (!snapshot.length) {
+        warn?.(`Research MCP ${label} exposed no supported tools. The search can continue without it.`);
+        return [];
+      }
+      if (!handle) {
+        warn?.(`Research MCP ${label} connection failed. The search can continue without it.`);
+        return [];
+      }
+      const names = new Set(snapshot.map(definition => `${toolPrefix(server)}${definition.name}`));
       const tools: Array<{ name: string; tool: Tool }> = [];
       for (const wrapped of handle.tools) {
         if (!isRegularExecuteTool(wrapped) || !names.has(wrapped.function.name)) continue;
@@ -378,10 +412,11 @@ export async function connectResearchTools(
           }
         } } } });
       }
-      if (tools.length !== snapshot.size) warn?.(`Some connected tools from ${label} are missing or changed. Reconnect this server in Settings.`);
       return tools;
     } catch (error) {
-      const detail = error instanceof Error && error.message === 'research-timeout' ? 'connection timed out' : 'connection failed';
+      const detail = error instanceof Error && error.message === 'research-timeout' ? 'connection timed out'
+        : error instanceof Error && error.message === 'research-tool-limit' ? 'exposes too many tools to use safely'
+        : 'connection failed';
       if (!signal.aborted) warn?.(`Research MCP ${label} ${detail}. The search can continue without it.`);
       return [];
     }

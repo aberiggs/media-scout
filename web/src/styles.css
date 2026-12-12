@@ -827,6 +827,11 @@ h1 { color: #f0f2ef; font-family: var(--display); font-size: clamp(1.875rem, 3vw
 .automation-group .ops-work-row { align-items: center; }
 .automation-group .ops-work-title h3 { overflow-wrap: break-word; word-break: normal; }
 .automation-incomplete { padding: 12px 18px; }
+.automation-waiting .section-body { padding: 0; }
+.watch-waiting-toggle { display: flex; width: 100%; align-items: center; gap: 8px; padding: 12px 18px; border: 0; border-top: 1px solid #272c28; background: transparent; color: #aab5ac; font-size: var(--type-small); line-height: 1.45; text-align: left; cursor: pointer; }
+.watch-waiting-toggle:hover { background: #1d231f; color: #dce4dd; }
+.watch-waiting-toggle .watch-chevron { flex: none; }
+.watch-waiting-toggle[aria-expanded="true"] .watch-chevron { transform: rotate(90deg); }
 .automation-rail { position: sticky; top: 84px; }
 .automation-rail .cycle-title { flex-wrap: wrap; }
 .automation-rail .activity-key { margin-top: 0; }

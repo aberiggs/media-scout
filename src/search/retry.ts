@@ -5,3 +5,9 @@ export function retryBackoffMinutes(failCount: number, minMinutes: number, maxMi
   const steps = [base, base * 2, base * 6, base * 12, base * 24, max];
   return Math.min(max, steps[Math.min(Math.max(failCount, 1) - 1, steps.length - 1)]!);
 }
+
+/** A retryable outcome must not reopen sooner than its backoff, even when media grace is shorter. */
+export function retryDeadline(now: number, minutes: number, mediaGrace: number | null, retryable: boolean): number {
+  const retryAt = now + minutes * 60_000;
+  return mediaGrace === null ? retryAt : retryable ? Math.max(mediaGrace, retryAt) : mediaGrace;
+}

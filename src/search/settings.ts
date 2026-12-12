@@ -37,14 +37,11 @@ export function migrateSettings(value: unknown): unknown {
   const settings = value as { version?: unknown; monitoring?: { failureBackoffMinMinutes?: unknown; failureBackoffMaxMinutes?: unknown } };
   if (settings.version !== 5) return value;
   const monitoring = settings.monitoring ?? {};
+  const legacyDefaults = monitoring.failureBackoffMinMinutes === 5 && monitoring.failureBackoffMaxMinutes === 60;
   return {
     ...settings,
     version: 6,
-    monitoring: {
-      ...monitoring,
-      failureBackoffMinMinutes: monitoring.failureBackoffMinMinutes === 5 ? 30 : monitoring.failureBackoffMinMinutes,
-      failureBackoffMaxMinutes: monitoring.failureBackoffMaxMinutes === 60 ? 1440 : monitoring.failureBackoffMaxMinutes,
-    },
+    monitoring: legacyDefaults ? { ...monitoring, failureBackoffMinMinutes: 30, failureBackoffMaxMinutes: 1440 } : monitoring,
   };
 }
 

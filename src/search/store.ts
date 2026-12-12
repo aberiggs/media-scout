@@ -433,6 +433,42 @@ export class SearchStore {
   }
   getAutomationAttempt(target:string):{lastAttempt:number;failCount:number;deadline:number;graceUntil:number;physicalKey:string|null}|null { const r=this.db.prepare('SELECT * FROM automation_attempts WHERE target=?').get(target) as {last_attempt:number;fail_count:number;deadline:number;grace_until:number;physical_key:string|null}|undefined; return r?{lastAttempt:r.last_attempt,failCount:r.fail_count,deadline:r.deadline,graceUntil:r.grace_until,physicalKey:r.physical_key}:null; }
   automationAttempts():Array<{target:string;lastAttempt:number;failCount:number;deadline:number;graceUntil:number;physicalKey:string|null}> { return (this.db.prepare('SELECT * FROM automation_attempts WHERE fail_count>0').all() as Array<{target:string;last_attempt:number;fail_count:number;deadline:number;grace_until:number;physical_key:string|null}>).map(r=>({target:r.target,lastAttempt:r.last_attempt,failCount:r.fail_count,deadline:r.deadline,graceUntil:r.grace_until,physicalKey:r.physical_key})); }
+  markAutomationRetryReconciled(id:string):void {
+    const row=this.db.prepare('SELECT context_json FROM search_work WHERE search_id=?').get(id) as {context_json:string}|undefined;
+    if(!row)return;
+    const context=parse<Record<string,unknown>>(row.context_json);
+    this.db.prepare('UPDATE search_work SET context_json=? WHERE search_id=?').run(json({...context,retryReconciled:true}),id);
+  }
+  private automationSearchRetryable(searchId:string,status:string):boolean {
+    if(['no-match','failed','interrupted','budget-exhausted'].includes(status))return true;
+    if(status!=='matched')return false;
+    const execution=this.executionsForSearch(searchId).at(-1);
+    return execution?.outcome==='rejected'||(execution?.receipt as {retryable?:unknown}|null|undefined)?.retryable===true;
+  }
+  reconcileAutomationRetries(now:number):number {
+    return this.db.transaction(()=>{
+      const rows=this.db.prepare(`SELECT w.search_id,w.context_json,s.status FROM search_work w JOIN searches s ON s.id=w.search_id WHERE w.source='automation' AND s.status NOT IN ('queued','running') AND s.created_at>? AND COALESCE(json_extract(w.context_json,'$.retryReconciled'),0)!=1`).all(now-7*86_400_000) as Array<{search_id:string;context_json:string;status:string}>;
+      let changed=0;
+      for(const row of rows) {
+        const context=parse<{targetKeys?:unknown;priorFailures?:unknown;retryBackoffMinMs?:unknown;retryBackoffMaxMs?:unknown}>(row.context_json);
+        const targetKeys=Array.isArray(context.targetKeys)?context.targetKeys.filter((key):key is string=>typeof key==='string'):[];
+        if(targetKeys.length&&this.automationSearchRetryable(row.search_id,row.status)) {
+          const priorFailures=context.priorFailures&&typeof context.priorFailures==='object'?context.priorFailures as Record<string,unknown>:{};
+          const minMs=typeof context.retryBackoffMinMs==='number'?context.retryBackoffMinMs:defaultSettings.monitoring.failureBackoffMinMinutes*60_000;
+          const maxMs=typeof context.retryBackoffMaxMs==='number'?context.retryBackoffMaxMs:defaultSettings.monitoring.failureBackoffMaxMinutes*60_000;
+          for(const target of targetKeys) {
+            const attempt=this.getAutomationAttempt(target), prior=Number(priorFailures[target]??0);
+            if(!attempt||attempt.failCount!==prior)continue;
+            const failCount=prior+1, minutes=retryBackoffMinutes(failCount,minMs/60_000,maxMs/60_000);
+            this.setAutomationAttempt(target,{...attempt,failCount,deadline:now+minutes*60_000,graceUntil:0});
+            changed++;
+          }
+        }
+        this.markAutomationRetryReconciled(row.search_id);
+      }
+      return changed;
+    }).immediate();
+  }
   setAutomationAttempt(target:string,value:{lastAttempt:number;failCount:number;deadline:number;graceUntil:number;physicalKey?:string|null}):void { this.db.prepare('INSERT INTO automation_attempts VALUES(?,?,?,?,?,?) ON CONFLICT(target) DO UPDATE SET last_attempt=excluded.last_attempt,fail_count=excluded.fail_count,deadline=excluded.deadline,grace_until=excluded.grace_until,physical_key=excluded.physical_key').run(target,value.lastAttempt,value.failCount,value.deadline,value.graceUntil,value.physicalKey??null); }
   deleteAutomationAttempt(target:string):void { this.db.prepare('DELETE FROM automation_attempts WHERE target=?').run(target); }
   saveObservation(source:string,observation:{observedAt:number;complete:boolean;payload:unknown}):void { this.db.prepare('INSERT INTO observations VALUES(?,?,?,?) ON CONFLICT(source) DO UPDATE SET observed_at=excluded.observed_at,complete=excluded.complete,payload_json=excluded.payload_json').run(source,observation.observedAt,+observation.complete,json(observation.payload)); }

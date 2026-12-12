@@ -38,7 +38,7 @@ export interface SearchWork { searchId: string; prompt: string; source: 'manual'
 export interface CandidateRecord { searchId: string; candidateId: string; safe: unknown; privateData: unknown; expiresAt: number }
 export interface AiringOffset { titleId: string; title: string; hoursEarly: number }
 export interface ExecutionChild { candidateId: string; physicalKey: string; title?: string; state: 'prepared'|'sending'|'submitted'|'rejected'|'uncertain'|'not-attempted'|'dry-run'; effectiveCategory?:string|null; categoryRouting?:'direct'|'configured-mapping'|'default-category'; categoryNote?:string; releaseCategoryIds?:number[]; message?: string }
-export interface ExecutionRecord { id:string; key:string; hash:string; searchId:string; planId:string; version:number; outcome:string; owner:string; leaseUntil:number; children:ExecutionChild[]; receipt:unknown; payload:unknown; updatedAt:number }
+export interface ExecutionRecord { id:string; key:string; hash:string; searchId:string; planId:string; version:number; outcome:string; owner:string; leaseUntil:number; children:ExecutionChild[]; receipt:unknown; payload:unknown; updatedAt:number; retryable?:boolean }
 type AutomationGrace = { mediaKey:string; graceUntil:number; passOwner?:string; attempt?:{startedAt:number;targetKeys:string[];failureBackoffMinMs:number;failureBackoffMaxMs:number} };
 type AutomationSendUndo = {
   mediaKey:string; priorGraceUntil:number|undefined; provisionalUntil:number;
@@ -142,8 +142,8 @@ export class SearchStore {
       if(blocked)return {blocked};
       const marker=grace(now);
       const prior = this.db.prepare("SELECT expires_at FROM grace WHERE kind='media' AND identity=? AND submission_key=?").get(marker.mediaKey,id) as {expires_at:number}|undefined;
-      const attempt=marker.attempt;
-      const deadlines=attempt ? this.db.prepare('SELECT target, deadline FROM automation_attempts WHERE last_attempt=? AND target IN (SELECT value FROM json_each(?))').all(attempt.startedAt,json(attempt.targetKeys)) as Array<{target:string;deadline:number}> : [];
+      const attempt=marker.attempt, searchId=this.execution(id)?.searchId;
+      const deadlines=attempt&&searchId ? this.db.prepare('SELECT target, deadline FROM automation_attempts WHERE last_attempt=? AND physical_key=? AND target IN (SELECT value FROM json_each(?))').all(attempt.startedAt,searchId,json(attempt.targetKeys)) as Array<{target:string;deadline:number}> : [];
       if(!this.transitionExecutionChild(id,owner,now,index,'sending',undefined,marker))return 'lost';
       return {started:{mediaKey:marker.mediaKey,priorGraceUntil:prior?.expires_at,provisionalUntil:marker.graceUntil,...(attempt?{attempts:{startedAt:attempt.startedAt,deadlines}}:{})}};
     }).immediate();
@@ -158,8 +158,9 @@ export class SearchStore {
         this.db.prepare("UPDATE grace SET expires_at=? WHERE kind='media' AND identity=? AND submission_key=? AND expires_at=?").run(undo.priorGraceUntil,undo.mediaKey,id,Math.max(undo.priorGraceUntil,undo.provisionalUntil));
       }
       if(undo.attempts?.deadlines.length) {
-        const restore=this.db.prepare('UPDATE automation_attempts SET deadline=? WHERE target=? AND last_attempt=? AND deadline=?');
-        for(const {target,deadline} of undo.attempts.deadlines) restore.run(deadline,target,undo.attempts.startedAt,undo.provisionalUntil);
+        const searchId=this.execution(id)?.searchId;
+        const restore=this.db.prepare('UPDATE automation_attempts SET deadline=? WHERE target=? AND last_attempt=? AND deadline=? AND physical_key=?');
+        for(const {target,deadline} of undo.attempts.deadlines) restore.run(deadline,target,undo.attempts.startedAt,undo.provisionalUntil,searchId);
       }
       return true;
     }).immediate();
@@ -179,24 +180,25 @@ export class SearchStore {
       if(state==='submitted'||state==='uncertain') this.db.prepare('UPDATE execution_holds SET expires_at=? WHERE execution_id=? AND physical_key=?').run(now+3_600_000,id,child.physicalKey);
       if(grace&&['sending','submitted','uncertain'].includes(state)) {
         this.db.prepare("INSERT INTO grace VALUES('media',?,?,?) ON CONFLICT(kind,identity) DO UPDATE SET submission_key=excluded.submission_key,expires_at=MAX(grace.expires_at,excluded.expires_at) WHERE grace.submission_key=excluded.submission_key OR grace.expires_at<=?").run(grace.mediaKey,id,grace.graceUntil,now);
-        if(grace.attempt) this.db.prepare('UPDATE automation_attempts SET deadline=? WHERE last_attempt=? AND target IN (SELECT value FROM json_each(?))').run(grace.graceUntil,grace.attempt.startedAt,json(grace.attempt.targetKeys));
+        if(grace.attempt) this.db.prepare('UPDATE automation_attempts SET deadline=? WHERE last_attempt=? AND physical_key=? AND target IN (SELECT value FROM json_each(?))').run(grace.graceUntil,grace.attempt.startedAt,prior.searchId,json(grace.attempt.targetKeys));
       }
       if(grace&&state==='rejected'&&!prior.children.some(c=>c.state==='submitted'||c.state==='uncertain')) {
         this.db.prepare("DELETE FROM grace WHERE kind='media' AND submission_key=?").run(id);
         if(grace.attempt) {
           const attempt=grace.attempt;
-          const rows=this.db.prepare('SELECT target, fail_count FROM automation_attempts WHERE last_attempt=? AND target IN (SELECT value FROM json_each(?))').all(attempt.startedAt,json(attempt.targetKeys)) as Array<{target:string;fail_count:number}>;
-          const update=this.db.prepare('UPDATE automation_attempts SET fail_count=?, deadline=? WHERE target=? AND last_attempt=?');
+          const rows=this.db.prepare('SELECT target, fail_count FROM automation_attempts WHERE last_attempt=? AND physical_key=? AND target IN (SELECT value FROM json_each(?))').all(attempt.startedAt,prior.searchId,json(attempt.targetKeys)) as Array<{target:string;fail_count:number}>;
+          const update=this.db.prepare('UPDATE automation_attempts SET fail_count=?, deadline=? WHERE target=? AND last_attempt=? AND physical_key=?');
           for(const row of rows) {
             const failCount=row.fail_count+1;
             const minutes=retryBackoffMinutes(failCount,attempt.failureBackoffMinMs/60_000,attempt.failureBackoffMaxMs/60_000);
-            update.run(failCount,now+minutes*60_000,row.target,attempt.startedAt);
+            update.run(failCount,now+minutes*60_000,row.target,attempt.startedAt,prior.searchId);
           }
         }
       }
       return true;
   }
-  finishExecution(id:string,owner:string,now:number,outcome:string,receipt:unknown):boolean { return this.db.transaction(()=>{const prior=this.execution(id); if(!prior||prior.owner!==owner||prior.leaseUntil<=now)return false; prior.outcome=outcome; prior.receipt=receipt; prior.updatedAt=now; const payload=prior.payload as Record<string,unknown>; delete payload.boundReleases; prior.payload=payload; if(typeof payload.confirmationId==='string')this.db.prepare('DELETE FROM execution_preparations WHERE id=?').run(payload.confirmationId); this.db.prepare('UPDATE executions SET outcome=?,payload_json=?,updated_at=? WHERE id=?').run(outcome,json(prior),now,id); if(typeof payload.automationMediaKey==='string')this.alignAutomationHolds(id,payload.automationMediaKey,now); return true; }).immediate(); }
+  markExecutionRetryable(id:string,owner:string,now:number,retryable:boolean):boolean { return this.db.transaction(()=>{const prior=this.execution(id); if(!prior||prior.owner!==owner||prior.leaseUntil<=now)return false; prior.retryable=retryable; prior.updatedAt=now; this.db.prepare('UPDATE executions SET payload_json=?,updated_at=? WHERE id=?').run(json(prior),now,id); return true; }).immediate(); }
+  finishExecution(id:string,owner:string,now:number,outcome:string,receipt:unknown):boolean { return this.db.transaction(()=>{const prior=this.execution(id); if(!prior||prior.owner!==owner||prior.leaseUntil<=now)return false; prior.outcome=outcome; prior.receipt=receipt; if((receipt as {retryable?:unknown}|null)?.retryable===true)prior.retryable=true; prior.updatedAt=now; const payload=prior.payload as Record<string,unknown>; delete payload.boundReleases; prior.payload=payload; if(typeof payload.confirmationId==='string')this.db.prepare('DELETE FROM execution_preparations WHERE id=?').run(payload.confirmationId); this.db.prepare('UPDATE executions SET outcome=?,payload_json=?,updated_at=? WHERE id=?').run(outcome,json(prior),now,id); if(typeof payload.automationMediaKey==='string')this.alignAutomationHolds(id,payload.automationMediaKey,now); return true; }).immediate(); }
   private alignAutomationHolds(executionId:string,key:string,now:number):void {
     const grace=this.db.prepare("SELECT expires_at FROM grace WHERE kind='media' AND identity=? AND submission_key=?").get(key,executionId) as {expires_at:number}|undefined;
     this.db.prepare('UPDATE execution_holds SET expires_at=? WHERE execution_id=?').run(grace?.expires_at??now,executionId);
@@ -214,7 +216,7 @@ export class SearchStore {
         const payload=r.payload as {boundReleases?:unknown;client?:{id?:number;protocol?:string};clientName?:string;defaultCategory?:string|null;configuredCategories?:unknown;dryRun?:boolean;automationMediaKey?:string};
         delete payload.boundReleases;r.payload=payload;
         if(typeof (payload as {confirmationId?:unknown}).confirmationId==='string') this.db.prepare('DELETE FROM execution_preparations WHERE id=?').run((payload as {confirmationId:string}).confirmationId);
-        r.receipt={executionId:r.id,searchId:r.searchId,planId:r.planId,version:r.version,outcome:r.outcome,updatedAt:new Date(now).toISOString(),...(payload.client?{client:{id:payload.client.id,name:payload.clientName??'Download client',protocol:payload.client.protocol,defaultCategory:payload.defaultCategory??null,configuredCategories:payload.configuredCategories}}:{}),dryRun:payload.dryRun??true,children:r.children.map(c=>({candidateId:c.candidateId,outcome:c.state,...(c.effectiveCategory!==undefined?{effectiveCategory:c.effectiveCategory}:{}),...(c.categoryRouting?{categoryRouting:c.categoryRouting}:{}),...(c.categoryNote?{categoryNote:c.categoryNote}:{}),...(c.releaseCategoryIds?{releaseCategoryIds:c.releaseCategoryIds}:{})}))};
+        r.receipt={executionId:r.id,searchId:r.searchId,planId:r.planId,version:r.version,outcome:r.outcome,updatedAt:new Date(now).toISOString(),...(payload.client?{client:{id:payload.client.id,name:payload.clientName??'Download client',protocol:payload.client.protocol,defaultCategory:payload.defaultCategory??null,configuredCategories:payload.configuredCategories}}:{}),dryRun:payload.dryRun??true,children:r.children.map(c=>({candidateId:c.candidateId,outcome:c.state,...(c.effectiveCategory!==undefined?{effectiveCategory:c.effectiveCategory}:{}),...(c.categoryRouting?{categoryRouting:c.categoryRouting}:{}),...(c.categoryNote?{categoryNote:c.categoryNote}:{}),...(c.releaseCategoryIds?{releaseCategoryIds:c.releaseCategoryIds}:{})})),...(r.retryable?{retryable:true}:{})};
         this.db.prepare('UPDATE executions SET outcome=?,owner=?,lease_until=?,payload_json=?,updated_at=? WHERE id=?').run(r.outcome,r.owner,now,json(r),now,row.id);
         this.db.prepare("DELETE FROM execution_holds WHERE execution_id=? AND physical_key IN (SELECT value FROM json_each(?))").run(row.id,json(r.children.filter(c=>['not-attempted','rejected','dry-run'].includes(c.state)).map(c=>c.physicalKey)));
         if(payload.automationMediaKey) this.alignAutomationHolds(row.id,payload.automationMediaKey,now);
@@ -287,11 +289,11 @@ export class SearchStore {
         const minMs=typeof context.retryBackoffMinMs==='number'?context.retryBackoffMinMs:defaultSettings.monitoring.failureBackoffMinMinutes*60_000;
         const maxMs=typeof context.retryBackoffMaxMs==='number'?context.retryBackoffMaxMs:defaultSettings.monitoring.failureBackoffMaxMinutes*60_000;
         const rows=this.db.prepare('SELECT target, fail_count FROM automation_attempts WHERE last_attempt=? AND target IN (SELECT value FROM json_each(?))').all(created_at,json(targetKeys)) as Array<{target:string;fail_count:number}>;
-        const update=this.db.prepare('UPDATE automation_attempts SET fail_count=?, deadline=? WHERE target=? AND last_attempt=?');
+        const update=this.db.prepare('UPDATE automation_attempts SET fail_count=?, deadline=? WHERE target=? AND last_attempt=? AND physical_key=?');
         for(const row of rows) {
           const failCount=row.fail_count+1;
           const minutes=retryBackoffMinutes(failCount,minMs/60_000,maxMs/60_000);
-          update.run(failCount,now+minutes*60_000,row.target,created_at);
+          update.run(failCount,now+minutes*60_000,row.target,created_at,id);
         }
       }
       this.db.prepare('UPDATE search_work SET owner=NULL,lease_expires_at=NULL WHERE lease_expires_at<=?').run(now);
@@ -434,15 +436,12 @@ export class SearchStore {
   getAutomationAttempt(target:string):{lastAttempt:number;failCount:number;deadline:number;graceUntil:number;physicalKey:string|null}|null { const r=this.db.prepare('SELECT * FROM automation_attempts WHERE target=?').get(target) as {last_attempt:number;fail_count:number;deadline:number;grace_until:number;physical_key:string|null}|undefined; return r?{lastAttempt:r.last_attempt,failCount:r.fail_count,deadline:r.deadline,graceUntil:r.grace_until,physicalKey:r.physical_key}:null; }
   automationAttempts():Array<{target:string;lastAttempt:number;failCount:number;deadline:number;graceUntil:number;physicalKey:string|null}> { return (this.db.prepare('SELECT * FROM automation_attempts WHERE fail_count>0').all() as Array<{target:string;last_attempt:number;fail_count:number;deadline:number;grace_until:number;physical_key:string|null}>).map(r=>({target:r.target,lastAttempt:r.last_attempt,failCount:r.fail_count,deadline:r.deadline,graceUntil:r.grace_until,physicalKey:r.physical_key})); }
   markAutomationRetryReconciled(id:string):void {
-    const row=this.db.prepare('SELECT context_json FROM search_work WHERE search_id=?').get(id) as {context_json:string}|undefined;
-    if(!row)return;
-    const context=parse<Record<string,unknown>>(row.context_json);
-    this.db.prepare('UPDATE search_work SET context_json=? WHERE search_id=?').run(json({...context,retryReconciled:true}),id);
+    this.db.prepare("UPDATE search_work SET context_json=json_set(context_json,'$.retryReconciled',json('true')) WHERE search_id=?").run(id);
   }
   private automationSearchDisposition(searchId:string,status:string):'retryable'|'non-retryable'|'pending' {
     if(['no-match','failed','interrupted','budget-exhausted'].includes(status))return 'retryable';
     if(status!=='matched')return 'non-retryable';
-    const execution=this.executionsForSearch(searchId).at(-1);
+    const execution=this.executionByKey(`automation:${searchId}`);
     if(!execution) {
       const deferred=this.db.prepare("SELECT 1 FROM search_events WHERE search_id=? AND json_extract(event_json,'$.type')='submission' AND json_extract(event_json,'$.data.outcome')='deferred' LIMIT 1").get(searchId);
       return deferred?'retryable':'pending';
@@ -452,7 +451,7 @@ export class SearchStore {
   }
   reconcileAutomationRetries(now:number):number {
     return this.db.transaction(()=>{
-      const rows=this.db.prepare(`SELECT w.search_id,w.context_json,s.status FROM search_work w JOIN searches s ON s.id=w.search_id WHERE w.source='automation' AND s.status NOT IN ('queued','running') AND s.created_at>? AND COALESCE(json_extract(w.context_json,'$.retryReconciled'),0)!=1`).all(now-7*86_400_000) as Array<{search_id:string;context_json:string;status:string}>;
+      const rows=this.db.prepare(`SELECT w.search_id,w.context_json,s.status FROM search_work w JOIN searches s ON s.id=w.search_id WHERE w.source='automation' AND s.status NOT IN ('queued','running') AND s.created_at>? AND COALESCE(json_extract(w.context_json,'$.retryReconciled'),0)!=1`).all(now-30*86_400_000) as Array<{search_id:string;context_json:string;status:string}>;
       let changed=0;
       for(const row of rows) {
         const context=parse<{targetKeys?:unknown;priorFailures?:unknown;retryBackoffMinMs?:unknown;retryBackoffMaxMs?:unknown}>(row.context_json);

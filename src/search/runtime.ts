@@ -889,6 +889,7 @@ export class SearchRuntime {
     const heartbeat=setInterval(()=>{try{if(!this.store.renewExecution(id,owner,this.clock(),30_000))leaseLost=true;}catch{leaseLost=true;}},5_000);
     heartbeat.unref();
     const stoppedReceipt=(from:number,message:string,retryable=false):ExecutionReceipt=>{
+      if(retryable&&!this.store.markExecutionRetryable(id,owner,this.clock(),true)) throw new Error('execution-ownership-lost');
       for(let j=from;j<op.children.length;j++) if(op.children[j]!.state==='prepared'&&!this.store.updateExecutionChild(id,owner,this.clock(),j,'not-attempted',message)) throw new Error('execution-ownership-lost');
       const current=this.store.execution(id)!;
       const outcome=this.executionOutcome(current.children);

@@ -40,9 +40,20 @@ describe('search store persistence and ownership', () => {
     const createdAt = 100, target = 'sonarr:source:4:40:41';
     store.enqueueSearch({ searchId: 'auto-expired', prompt: 'scheduled', now: createdAt, source: 'automation', context: { targetKeys: [target], retryBackoffMinMs: 30 * 60_000, retryBackoffMaxMs: 1440 * 60_000 } });
     expect(store.claimAutomationSearchById('auto-expired', 'owner', createdAt, 100)).not.toBeNull();
-    store.setAutomationAttempt(target, { lastAttempt: createdAt, failCount: 1, deadline: createdAt + 30 * 60_000, graceUntil: 0 });
+    store.setAutomationAttempt(target, { lastAttempt: createdAt, failCount: 1, deadline: createdAt + 30 * 60_000, graceUntil: 0, physicalKey: 'auto-expired' });
     expect(store.recoverExpiredSearchWork(201)).toBe(1);
     expect(store.getAutomationAttempt(target)).toMatchObject({ failCount: 2, deadline: 201 + 60 * 60_000 });
+    store.close();
+  });
+  it('does not restore a cleared retry streak when the old worker lease expires', () => {
+    const store = openSearchStore(':memory:');
+    const createdAt = 100, target = 'sonarr:source:4:40:41';
+    store.enqueueSearch({ searchId: 'auto-reset', prompt: 'scheduled', now: createdAt, source: 'automation', context: { targetKeys: [target], retryBackoffMinMs: 30 * 60_000, retryBackoffMaxMs: 1440 * 60_000 } });
+    expect(store.claimAutomationSearchById('auto-reset', 'owner', createdAt, 100)).not.toBeNull();
+    store.setAutomationAttempt(target, { lastAttempt: createdAt, failCount: 5, deadline: createdAt + 3_600_000, graceUntil: 0, physicalKey: 'auto-reset' });
+    store.setAutomationAttempt(target, { lastAttempt: createdAt, failCount: 0, deadline: 0, graceUntil: 0, physicalKey: null });
+    expect(store.recoverExpiredSearchWork(201)).toBe(1);
+    expect(store.getAutomationAttempt(target)).toMatchObject({ failCount: 0, deadline: 0 });
     store.close();
   });
   it('reconciles a claimed terminal automation outcome once after a restart', () => {
@@ -61,6 +72,21 @@ describe('search store persistence and ownership', () => {
     expect(store.getAutomationAttempt(target)).toMatchObject({ failCount: 3, deadline: 1000 + 180 * 60_000 });
     store.close();
     rmSync(directory, { recursive: true, force: true });
+  });
+  it('uses the automation execution when a newer manual execution exists', () => {
+    const store = openSearchStore(':memory:');
+    const createdAt = 100, target = 'sonarr:source:4:40:41', searchId = 'auto-search';
+    store.enqueueSearch({ searchId, prompt: 'scheduled', now: createdAt, source: 'automation', context: { targetKeys: [target], priorFailures: { [target]: 1 }, retryBackoffMinMs: 30 * 60_000, retryBackoffMaxMs: 1440 * 60_000 } });
+    store.claimAutomationSearchById(searchId, 'owner', createdAt, 100);
+    store.setAutomationAttempt(target, { lastAttempt: createdAt, failCount: 1, deadline: createdAt + 30 * 60_000, graceUntil: 0, physicalKey: searchId });
+    store.finishSearch(searchId, 'matched', { version: 1, status: 'matched', counts: { decisions: 0, searches: 0, candidates: 0 } }, createdAt);
+    store.createExecution({ id: 'auto-exec', key: `automation:${searchId}`, hash: 'hash', searchId, planId: 'plan', version: 2, payload: {}, children: [{ candidateId: 'c', physicalKey: 'p', state: 'prepared' }], owner: 'owner', now: createdAt, leaseUntil: createdAt + 1000 });
+    expect(store.finishExecution('auto-exec', 'owner', createdAt + 1, 'not-attempted', { retryable: true })).toBe(true);
+    store.createExecution({ id: 'manual-exec', key: `manual:${searchId}`, hash: 'hash', searchId, planId: 'plan', version: 2, payload: {}, children: [{ candidateId: 'c', physicalKey: 'p2', state: 'prepared' }], owner: 'owner', now: createdAt + 2, leaseUntil: createdAt + 2000 });
+    expect(store.finishExecution('manual-exec', 'owner', createdAt + 3, 'submitted', { outcome: 'submitted' })).toBe(true);
+    expect(store.reconcileAutomationRetries(1000)).toBe(1);
+    expect(store.getAutomationAttempt(target)).toMatchObject({ failCount: 2, deadline: 1000 + 60 * 60_000 });
+    store.close();
   });
   it('does not reconcile an unclaimed automation attempt', () => {
     const store = openSearchStore(':memory:');

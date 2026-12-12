@@ -12,7 +12,7 @@ describe('execution journal', () => {
       const now=1_800_000_000_000;
       store.createExecution({id:'auto-exec',key:'auto-key',hash:'hash',searchId:'auto-search',planId:'plan',version:2,payload:{},children:[{candidateId:'candidate',physicalKey:'physical',state:'prepared'}],owner:'owner',now,leaseUntil:now+30_000});
       const grace={mediaKey:'sonarr:show',graceUntil:now+30*60_000,attempt:{startedAt:now,targetKeys:['episode-1'],failureBackoffMinMs:60_000,failureBackoffMaxMs:10*60_000}};
-      store.setAutomationAttempt('episode-1',{lastAttempt:now,failCount:1,deadline:now+120*60_000,graceUntil:0});
+      store.setAutomationAttempt('episode-1',{lastAttempt:now,failCount:1,deadline:now+120*60_000,graceUntil:0,physicalKey:'auto-search'});
       expect(store.updateExecutionChild('auto-exec','owner',now,0,'sending',undefined,grace)).toBe(true);
       store.close();store=openSearchStore(path);
       expect(store.getMediaGrace('sonarr:show',now)).toBe(grace.graceUntil);
@@ -24,12 +24,25 @@ describe('execution journal', () => {
       expect(store.getAutomationAttempt('episode-1')).toMatchObject({deadline:now+1+2*60_000,failCount:2});
     } finally {store.close();rmSync(dir,{recursive:true,force:true});}
   });
+  it('preserves a retryable stop and media grace through execution recovery', () => {
+    const store = openSearchStore(':memory:');
+    const now = 1_800_000_000_000;
+    store.createExecution({ id: 'retryable-crash', key: 'automation:search', hash: 'hash', searchId: 'search', planId: 'plan', version: 2, payload: { automationMediaKey: 'sonarr:show' }, children: [{ candidateId: 'c1', physicalKey: 'p1', state: 'prepared' }, { candidateId: 'c2', physicalKey: 'p2', state: 'prepared' }], owner: 'owner', now, leaseUntil: now + 30_000 });
+    expect(store.markExecutionRetryable('retryable-crash', 'owner', now, true)).toBe(true);
+    const grace = { mediaKey: 'sonarr:show', graceUntil: now + 30 * 60_000 };
+    expect(store.updateExecutionChild('retryable-crash', 'owner', now + 1, 0, 'sending', undefined, grace)).toBe(true);
+    expect(store.updateExecutionChild('retryable-crash', 'owner', now + 2, 0, 'submitted', undefined, grace)).toBe(true);
+    expect(store.recoverExecutions(now + 30_000)).toBe(1);
+    expect(store.execution('retryable-crash')?.receipt).toMatchObject({ retryable: true });
+    expect(store.getMediaGrace('sonarr:show', now + 30_000)).not.toBeNull();
+    store.close();
+  });
   it('retains grace for a possibly accepted send recovered after process restart', () => {
     const dir=mkdtempSync(join(tmpdir(),'execution-recovery-grace-')),path=join(dir,'search.db');
     let store=openSearchStore(path);
     try {
       store.createExecution({id:'auto-crash',key:'crash-key',hash:'hash',searchId:'auto-search',planId:'plan',version:2,payload:{},children:[{candidateId:'candidate',physicalKey:'physical',state:'prepared'}],owner:'owner',now:100,leaseUntil:200});
-      store.setAutomationAttempt('movie-7',{lastAttempt:100,failCount:0,deadline:720_000,graceUntil:0});
+      store.setAutomationAttempt('movie-7',{lastAttempt:100,failCount:0,deadline:720_000,graceUntil:0,physicalKey:'auto-search'});
       store.updateExecutionChild('auto-crash','owner',101,0,'sending',undefined,{mediaKey:'radarr:movie:7',graceUntil:180_000,attempt:{startedAt:100,targetKeys:['movie-7'],failureBackoffMinMs:60_000,failureBackoffMaxMs:600_000}});
       store.close();store=openSearchStore(path);
       expect(store.recoverExecutions(201)).toBe(1);
@@ -46,7 +59,7 @@ describe('execution journal', () => {
       const grace={mediaKey:'movie',passOwner:'pass',graceUntil:181_000,attempt};
       const children=Array.from({length:priorSend?2:1},(_,i)=>({candidateId:`c${i}`,physicalKey:`physical${i}`,state:'prepared' as const}));
       expect(store.acquireLease('automation-pass','pass',now,900_000)).toBe(true);
-      store.setAutomationAttempt('target',{lastAttempt:now,failCount:1,deadline:initialDeadline,graceUntil:0});
+      store.setAutomationAttempt('target',{lastAttempt:now,failCount:1,deadline:initialDeadline,graceUntil:0,physicalKey:'search'});
       expect(store.createExecution({id:'exec',key:'key',hash:'hash',searchId:'search',planId:'plan',version:2,payload:{automationMediaKey:grace.mediaKey},children,owner:'owner',now,leaseUntil})).toBe('created');
       if(priorSend) {
         expect(store.updateExecutionChild('exec','owner',now+1,0,'sending',undefined,grace)).toBe(true);

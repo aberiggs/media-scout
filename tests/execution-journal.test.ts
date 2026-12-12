@@ -104,8 +104,9 @@ describe('execution journal', () => {
       expect(store.resetUnsentAutomationChild('auto-exec', 'owner', index, () => now + 4, marked.started)).toBe(true);
       store.close();
       store = openSearchStore(path);
-      expect(store.recoverExecutions(now + 30_000)).toBe(1);
-      expect(store.reconcileAutomationRetries(now + 30_001)).toBe(1);
+      expect(store.recoverExecutions(now + 200 * 60_000)).toBe(1);
+      if (priorSend) expect(store.execution('auto-exec')?.graceUntil).toBe(now + 30 * 60_000);
+      expect(store.reconcileAutomationRetries(now + 200 * 60_000 + 1)).toBe(1);
       expect(store.getAutomationAttempt(target)).toMatchObject(priorSend
         ? { failCount: 0, deadline: now + 30 * 60_000 }
         : { failCount: 0, deadline: now + 30_000 + 120 * 60_000 });

@@ -220,6 +220,7 @@ export class SearchStore {
         r.children=r.children.map(c=>c.state==='sending'?{...c,state:'uncertain'}:c.state==='prepared'?{...c,state:'not-attempted'}:c);
         const submitted=r.children.some(c=>c.state==='submitted'), rejected=r.children.some(c=>c.state==='rejected');
         r.outcome=uncertain?'uncertain':r.children.every(c=>c.state==='dry-run')?'dry-run':submitted?(rejected||r.children.some(c=>c.state==='not-attempted')?'partial':'submitted'):rejected?'rejected':'not-attempted';
+        r.outcomeAt=r.outcomeAt??r.leaseUntil;
         r.owner='recovered';r.leaseUntil=now;r.updatedAt=now;
         const payload=r.payload as {boundReleases?:unknown;client?:{id?:number;protocol?:string};clientName?:string;defaultCategory?:string|null;configuredCategories?:unknown;dryRun?:boolean;automationMediaKey?:string};
         delete payload.boundReleases;r.payload=payload;

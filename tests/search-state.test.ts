@@ -41,8 +41,8 @@ describe('search store persistence and ownership', () => {
     store.enqueueSearch({ searchId: 'auto-expired', prompt: 'scheduled', now: createdAt, source: 'automation', context: { targetKeys: [target], retryBackoffMinMs: 30 * 60_000, retryBackoffMaxMs: 1440 * 60_000 } });
     expect(store.claimAutomationSearchById('auto-expired', 'owner', createdAt, 100)).not.toBeNull();
     store.setAutomationAttempt(target, { lastAttempt: createdAt, failCount: 1, deadline: createdAt + 30 * 60_000, graceUntil: 0, physicalKey: 'auto-expired' });
-    expect(store.recoverExpiredSearchWork(201)).toBe(1);
-    expect(store.getAutomationAttempt(target)).toMatchObject({ failCount: 2, deadline: 201 + 60 * 60_000 });
+    expect(store.recoverExpiredSearchWork(createdAt + 3 * 86_400_000)).toBe(1);
+    expect(store.getAutomationAttempt(target)).toMatchObject({ failCount: 2, deadline: 200 + 60 * 60_000 });
     store.close();
   });
   it('does not restore a cleared retry streak when the old worker lease expires', () => {

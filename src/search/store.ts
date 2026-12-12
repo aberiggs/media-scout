@@ -276,12 +276,12 @@ export class SearchStore {
   renewLease(resource:string,owner:string,now:number,ttl:number):boolean { return this.db.prepare('UPDATE leases SET expires_at=? WHERE resource=? AND owner=? AND expires_at>?').run(now+ttl,resource,owner,now).changes===1; }
   recoverExpiredSearchWork(now:number):number {
     return this.db.transaction(() => {
-      const expired=this.db.prepare("SELECT s.id, s.created_at, s.result_json, w.context_json FROM searches s JOIN search_work w ON w.search_id=s.id WHERE s.status='running' AND w.lease_expires_at<=?").all(now) as Array<{id:string;created_at:number;result_json:string|null;context_json:string}>;
-      for(const {id,created_at,result_json,context_json} of expired) {
+      const expired=this.db.prepare("SELECT s.id, s.created_at, s.result_json, w.context_json, w.lease_expires_at FROM searches s JOIN search_work w ON w.search_id=s.id WHERE s.status='running' AND w.lease_expires_at<=?").all(now) as Array<{id:string;created_at:number;result_json:string|null;context_json:string;lease_expires_at:number}>;
+      for(const {id,created_at,result_json,context_json,lease_expires_at} of expired) {
         const message='Search was interrupted after its worker ownership lease expired.';
         const result={version:1,status:'interrupted',message,counts:{decisions:0,searches:0,candidates:0}};
-        this.db.prepare("UPDATE searches SET status='interrupted',finished_at=?,result_json=? WHERE id=? AND status='running'").run(now,json(result),id);
-        this.db.prepare("INSERT INTO search_events(search_id,event_json,created_at) VALUES(?,?,?)").run(id,json({type:'error',data:{code:'worker-lease-expired',message}}),now);
+        this.db.prepare("UPDATE searches SET status='interrupted',finished_at=?,result_json=? WHERE id=? AND status='running'").run(lease_expires_at,json(result),id);
+        this.db.prepare("INSERT INTO search_events(search_id,event_json,created_at) VALUES(?,?,?)").run(id,json({type:'error',data:{code:'worker-lease-expired',message}}),lease_expires_at);
         if(result_json!==null) continue;
         const context=parse<{targetKeys?:unknown;retryBackoffMinMs?:unknown;retryBackoffMaxMs?:unknown}>(context_json);
         const targetKeys=Array.isArray(context.targetKeys)?context.targetKeys.filter((key):key is string=>typeof key==='string'):[];
@@ -293,7 +293,7 @@ export class SearchStore {
         for(const row of rows) {
           const failCount=row.fail_count+1;
           const minutes=retryBackoffMinutes(failCount,minMs/60_000,maxMs/60_000);
-          update.run(failCount,now+minutes*60_000,row.target,created_at,id);
+          update.run(failCount,lease_expires_at+minutes*60_000,row.target,created_at,id);
         }
       }
       this.db.prepare('UPDATE search_work SET owner=NULL,lease_expires_at=NULL WHERE lease_expires_at<=?').run(now);
@@ -454,11 +454,11 @@ export class SearchStore {
       const rows=this.db.prepare(`SELECT w.search_id,w.context_json,s.status,s.created_at,s.finished_at FROM search_work w JOIN searches s ON s.id=w.search_id WHERE w.source='automation' AND s.status NOT IN ('queued','running') AND s.created_at>? AND COALESCE(json_extract(w.context_json,'$.retryReconciled'),0)!=1`).all(now-30*86_400_000) as Array<{search_id:string;context_json:string;status:string;created_at:number;finished_at:number|null}>;
       let changed=0;
       for(const row of rows) {
-        const context=parse<{targetKeys?:unknown;priorFailures?:unknown;retryBackoffMinMs?:unknown;retryBackoffMaxMs?:unknown}>(row.context_json);
+        const context=parse<{targetKeys?:unknown;priorFailures?:unknown;retryBackoffMinMs?:unknown;retryBackoffMaxMs?:unknown;searchRetryMs?:unknown}>(row.context_json);
         const targetKeys=Array.isArray(context.targetKeys)?context.targetKeys.filter((key):key is string=>typeof key==='string'):[];
         const outcome=this.automationSearchOutcome(row.search_id,row.status,row.finished_at??row.created_at);
         if(outcome.disposition==='pending')continue;
-        if(outcome.disposition==='retryable'&&targetKeys.length) {
+        if(targetKeys.length&&outcome.disposition==='retryable') {
           const priorFailures=context.priorFailures&&typeof context.priorFailures==='object'?context.priorFailures as Record<string,unknown>:{};
           const minMs=typeof context.retryBackoffMinMs==='number'?context.retryBackoffMinMs:defaultSettings.monitoring.failureBackoffMinMinutes*60_000;
           const maxMs=typeof context.retryBackoffMaxMs==='number'?context.retryBackoffMaxMs:defaultSettings.monitoring.failureBackoffMaxMinutes*60_000;
@@ -467,6 +467,18 @@ export class SearchStore {
             if(!attempt||attempt.physicalKey!==row.search_id||attempt.failCount!==prior)continue;
             const failCount=prior+1, minutes=retryBackoffMinutes(failCount,minMs/60_000,maxMs/60_000);
             this.setAutomationAttempt(target,{...attempt,failCount,deadline:outcome.at+minutes*60_000,graceUntil:0,physicalKey:row.search_id});
+            changed++;
+          }
+        } else if(targetKeys.length&&outcome.disposition==='non-retryable') {
+          const priorFailures=context.priorFailures&&typeof context.priorFailures==='object'?context.priorFailures as Record<string,unknown>:{};
+          const searchRetryMs=typeof context.searchRetryMs==='number'?context.searchRetryMs:defaultSettings.monitoring.searchRetryMinutes*60_000;
+          const execution=this.executionByKey(`automation:${row.search_id}`);
+          const mediaKey=(execution?.payload as {automationMediaKey?:unknown}|null)?.automationMediaKey;
+          const mediaGrace=typeof mediaKey==='string'?this.getMediaGrace(mediaKey,now):null;
+          for(const target of targetKeys) {
+            const attempt=this.getAutomationAttempt(target), prior=Number(priorFailures[target]??0);
+            if(!attempt||attempt.physicalKey!==row.search_id||attempt.failCount!==prior)continue;
+            this.setAutomationAttempt(target,{...attempt,failCount:0,deadline:mediaGrace??outcome.at+searchRetryMs,graceUntil:0,physicalKey:row.search_id});
             changed++;
           }
         }

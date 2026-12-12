@@ -1142,7 +1142,8 @@ export class SearchRuntime {
         targetKeys: selectedTargets.map(target => target.key),
         priorFailures: Object.fromEntries(priorFailures),
         retryBackoffMinMs: settings.monitoring.failureBackoffMinMinutes * 60_000,
-        retryBackoffMaxMs: settings.monitoring.failureBackoffMaxMinutes * 60_000 } });
+        retryBackoffMaxMs: settings.monitoring.failureBackoffMaxMinutes * 60_000,
+        searchRetryMs: settings.monitoring.searchRetryMinutes * 60_000 } });
     const owner = this.store.newOwner(), work = this.store.claimAutomationSearchById(searchId, owner, now, 900_000);
     if (!work) {this.store.interruptAutomationSearch(searchId,this.clock());return { observedAt: this.clock(), ran: false, reason: 'claim-unavailable' };}
     this.store.setSetting(`automation-group-last:${selectedGroup![0]}`,now);

@@ -26,9 +26,26 @@ export const defaultSettings: Settings = {
   version: 5,
   integrations: { prowlarr: { url: '', apiKey: '', tvClientId: null, movieClientId: null }, sonarr: { url: '', apiKey: '' }, radarr: { url: '', apiKey: '' } },
   ai: { apiKey: '', model: 'openai/gpt-6.1-sol', baseUrl: 'https://openrouter.ai/api/v1', preferences: '' },
-  monitoring: { enabled: false, allowDownloads: false, intervalMinutes: 5, airingDelayMinutes: 0, searchRetryMinutes: 30, failureBackoffMinMinutes: 5, failureBackoffMaxMinutes: 60, queueGraceMinutes: 30 },
+  monitoring: { enabled: false, allowDownloads: false, intervalMinutes: 5, airingDelayMinutes: 0, searchRetryMinutes: 30, failureBackoffMinMinutes: 30, failureBackoffMaxMinutes: 1440, queueGraceMinutes: 30 },
   search: { maxDecisions: 100, maxSearches: 100, deadlineMinutes: 30, concurrentSearches: 3 }, safety: { dryRun: true },
 };
+
+/** Upgrade the original failure-only defaults (5m/60m) to the shared retry schedule defaults (30m/24h). */
+export function migrateSettings(value: unknown): unknown {
+  if (!value || typeof value !== 'object') return value;
+  const settings = value as { monitoring?: { failureBackoffMinMinutes?: unknown; failureBackoffMaxMinutes?: unknown } };
+  const monitoring = settings.monitoring;
+  if (!monitoring || monitoring.failureBackoffMinMinutes !== 5 || monitoring.failureBackoffMaxMinutes !== 60) return value;
+  return { ...settings, monitoring: { ...monitoring, failureBackoffMinMinutes: 30, failureBackoffMaxMinutes: 1440 } };
+}
+
+/** 30m → 1h → 3h → 6h → 12h → 1d, then once per day. */
+export function retryBackoffMinutes(failCount: number, settings: Pick<Settings, 'monitoring'>): number {
+  const base = Math.max(1, settings.monitoring.failureBackoffMinMinutes);
+  const max = Math.max(base, settings.monitoring.failureBackoffMaxMinutes);
+  const steps = [base, base * 2, base * 6, base * 12, base * 24, max];
+  return Math.min(max, steps[Math.min(Math.max(failCount, 1) - 1, steps.length - 1)]!);
+}
 
 export function missingSettings(settings: Settings): string[] {
   const required: Array<[string, string]> = [

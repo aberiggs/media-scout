@@ -14,7 +14,7 @@ import { RESEARCH_INSTRUCTIONS } from './prompt';
 import { openSearchStore, type SearchStore, type SearchRecord } from './store';
 import { enabledResearchServerConfigs } from './research-mcp';
 import { PROWLARR_INDEXERS_TIMEOUT_MS, PROWLARR_SEARCH_TIMEOUT_MS, prowlarrCandidateSnapshotSchema, type ProwlarrSearchInput } from './prowlarr-tools';
-import { defaultSettings, missingSettings, settingsSchema, type Settings } from './settings';
+import { defaultSettings, migrateSettings, missingSettings, retryBackoffMinutes, settingsSchema, type Settings } from './settings';
 import type { SearchLabeler } from './label';
 import { acquisitionRequestSchema, idempotencyKeySchema, searchRequestSchema, type SearchRequest, type SearchStatus } from './contracts';
 import type { Release } from '../types/prowlarr';
@@ -250,8 +250,10 @@ export class SearchRuntime {
     this.retryWindowMs = options.retryWindowMs ?? 60_000;
     this.store = options.store ?? openSearchStore(options.databasePath ?? 'data/media-scout-search.db');
     const saved = this.store.getSetting('application-settings');
-    const parsed = settingsSchema.parse(saved ?? options.initialSettings ?? defaultSettings);
-    if (!saved) this.store.setSetting('application-settings', parsed);
+    const raw = saved ?? options.initialSettings ?? defaultSettings;
+    const migrated = migrateSettings(raw);
+    const parsed = settingsSchema.parse(migrated);
+    if (!saved || migrated !== raw) this.store.setSetting('application-settings', parsed);
     if(!this.store.hasLiveLease('automation-pass',this.clock()))this.store.interruptQueuedAutomation(this.clock());
     this.store.recoverExecutions(this.clock());
     this.maintain();
@@ -261,7 +263,7 @@ export class SearchRuntime {
   }
 
   getSettings(): Settings {
-    const parsed = settingsSchema.safeParse(this.store.getSetting('application-settings'));
+    const parsed = settingsSchema.safeParse(migrateSettings(this.store.getSetting('application-settings')));
     if (!parsed.success) throw new Error('Saved application settings are invalid');
     return parsed.data;
   }
@@ -531,7 +533,7 @@ export class SearchRuntime {
     return this.labelBackfill;
   }
   saveSettings(value: unknown): { ok: true; settings: Settings } | { ok: false; issues: Array<{ path: PropertyKey[]; message: string; code: string }> } {
-    const parsed = settingsSchema.safeParse(value);
+    const parsed = settingsSchema.safeParse(migrateSettings(value));
     if (!parsed.success) return { ok: false, issues: parsed.error.issues.map(({ path, message, code }) => ({ path, message, code })) };
     const before = this.getSettings().integrations.prowlarr, after = parsed.data.integrations.prowlarr;
     if (before.url !== after.url || before.apiKey !== after.apiKey) {
@@ -1049,8 +1051,17 @@ export class SearchRuntime {
     const sonarrSource = sources.sonarr;
     const offsets = new Map(sonarrSource ? this.store.airingOffsets(sonarrSource).map(offset => [offset.titleId, offset.hoursEarly]) : []);
     const delayMinutes = settings.monitoring.airingDelayMinutes;
+    const timingByKey = new Map<string, ReturnType<typeof timingFor>>();
+    for (const target of snapshot.targets) {
+      timingByKey.set(target.key, timingFor(target, target.provider === 'sonarr' && offsets.size ? offsets.get(titleId(mediaKey(target))) ?? 0 : 0, delayMinutes, now));
+    }
+    // A timing shift that makes an item not due again clears its retry penalty. Removed items clear too.
+    for (const attempt of this.store.automationAttempts()) {
+      const timing = timingByKey.get(attempt.target);
+      if (!timing || !timing.available) this.store.setAutomationAttempt(attempt.target, { ...attempt, failCount: 0, deadline: 0, graceUntil: 0 });
+    }
     const eligible = snapshot.targets.filter(target => snapshot[target.provider].known && target.sourceFingerprint === sources[target.provider]
-      && timingFor(target, target.provider === 'sonarr' && offsets.size ? offsets.get(titleId(mediaKey(target))) ?? 0 : 0, delayMinutes, now).eligible
+      && timingByKey.get(target.key)!.eligible
       && !(target.provider === 'sonarr' && snapshot.sonarr.diagnostics.unknownSeriesIds?.includes(target.serviceId))
       && !observedGrace.has(mediaKey(target)) && !this.store.getMediaGrace(mediaKey(target),now)
       && (this.store.getAutomationAttempt(target.key)?.deadline ?? 0) <= now);
@@ -1082,8 +1093,18 @@ export class SearchRuntime {
     const { prompt, kind, selectedTargets, deferredTargets } = brief;
     if (!ownsPass()) return {observedAt:this.clock(),ran:false,reason:'lease-lost'};
     const searchId = randomUUID();
+    const timing = selectedTargets.map(target => ({
+      titleId: titleId(mediaKey(target)),
+      ...(typeof target.context.seasonNumber === 'number' ? { seasonNumber: target.context.seasonNumber } : {}),
+      ...(typeof target.context.episodeNumber === 'number' ? { episodeNumber: target.context.episodeNumber } : {}),
+      airAt: target.airAt,
+      hoursEarly: target.provider === 'sonarr' && offsets.size ? offsets.get(titleId(mediaKey(target))) ?? 0 : 0,
+      delayMinutes,
+      eligibleAt: timingByKey.get(target.key)?.eligibleAt,
+      now,
+    }));
     this.store.enqueueSearch({ searchId, prompt: JSON.stringify({ version: 3, prompt, kind }), now, source: 'automation',
-      context: { passOwner, workload:{selectedTargets:selectedTargets.length,deferredTargets} } });
+      context: { passOwner, workload:{selectedTargets:selectedTargets.length,deferredTargets}, timing } });
     const priorFailures=new Map(selectedTargets.map(target=>[target.key,this.store.getAutomationAttempt(target.key)?.failCount??0]));
     const owner = this.store.newOwner(), work = this.store.claimAutomationSearchById(searchId, owner, now, 900_000);
     if (!work) {this.store.interruptAutomationSearch(searchId,this.clock());return { observedAt: this.clock(), ran: false, reason: 'claim-unavailable' };}
@@ -1116,19 +1137,17 @@ export class SearchRuntime {
       }
     }
     if (!ownsPass()) return { observedAt: this.clock(), ran: false, reason: 'lease-lost' };
-    if (receipt?.outcome === 'rejected') return { observedAt: this.clock(), ran: true, reason: 'rejected' };
+    const rejected = receipt?.outcome === 'rejected';
     const failed = ['failed','interrupted','budget-exhausted'].includes(result.status);
+    const retryable = failed || result.status === 'no-match' || executionFailed || rejected;
     const mediaGrace = this.store.getMediaGrace(groupKey,this.clock());
     for (const target of selectedTargets) {
-      const isFailed=failed||executionFailed;
-      const failCount = isFailed ? (priorFailures.get(target.key) ?? 0) + 1 : 0;
-      const minutes = isFailed
-        ? Math.min(settings.monitoring.failureBackoffMaxMinutes, settings.monitoring.failureBackoffMinMinutes * 2 ** Math.min(20, failCount - 1))
-        : settings.monitoring.searchRetryMinutes;
+      const failCount = retryable ? (priorFailures.get(target.key) ?? 0) + 1 : 0;
+      const minutes = retryable ? retryBackoffMinutes(failCount, settings) : settings.monitoring.searchRetryMinutes;
       this.store.setAutomationAttempt(target.key, { lastAttempt: now, failCount, deadline: mediaGrace ?? this.clock() + minutes * 60_000, graceUntil: 0 });
     }
     if (!this.store.ownsLease('automation-pass', passOwner, this.clock())) return { observedAt: this.clock(), ran: false, reason: 'lease-lost' };
-    return { observedAt: this.clock(), ran: true, reason: result.status };
+    return { observedAt: this.clock(), ran: true, reason: rejected ? 'rejected' : result.status };
   }
 
 

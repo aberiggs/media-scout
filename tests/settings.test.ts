@@ -1,11 +1,21 @@
 import { describe, expect, it } from 'vitest';
-import { defaultSettings, settingsSchema, missingSettings } from '../src/settings';
+import { defaultSettings, settingsSchema, missingSettings, migrateSettings, retryBackoffMinutes } from '../src/settings';
 import { SearchRuntime } from '../src/search/runtime';
 import { openSearchStore } from '../src/search/store';
 describe('search-first settings', () => {
   it('defaults to disabled monitoring and no downloads', () => {
-    expect(settingsSchema.parse(defaultSettings)).toMatchObject({ version: 5, safety: { dryRun: true }, monitoring: { enabled: false, allowDownloads: false, airingDelayMinutes: 0, searchRetryMinutes: 30 }, search: { maxDecisions: 100, maxSearches: 100, deadlineMinutes: 30 } });
+    expect(settingsSchema.parse(defaultSettings)).toMatchObject({ version: 5, safety: { dryRun: true }, monitoring: { enabled: false, allowDownloads: false, airingDelayMinutes: 0, searchRetryMinutes: 30, failureBackoffMinMinutes: 30, failureBackoffMaxMinutes: 1440 }, search: { maxDecisions: 100, maxSearches: 100, deadlineMinutes: 30 } });
     expect(defaultSettings.ai.model).toBe('openai/gpt-6.1-sol');
+  });
+  it('upgrades the original failure backoff defaults to the shared retry schedule', () => {
+    const legacy = { ...defaultSettings, monitoring: { ...defaultSettings.monitoring, failureBackoffMinMinutes: 5, failureBackoffMaxMinutes: 60 } };
+    expect(migrateSettings(legacy)).toMatchObject({ monitoring: { failureBackoffMinMinutes: 30, failureBackoffMaxMinutes: 1440 } });
+    const custom = { ...defaultSettings, monitoring: { ...defaultSettings.monitoring, failureBackoffMinMinutes: 15, failureBackoffMaxMinutes: 120 } };
+    expect(migrateSettings(custom)).toBe(custom);
+  });
+  it('backs off failed and no-match retries from 30 minutes to one day', () => {
+    const minutes = [1, 2, 3, 4, 5, 6, 7].map(failCount => retryBackoffMinutes(failCount, defaultSettings));
+    expect(minutes).toEqual([30, 60, 180, 360, 720, 1440, 1440]);
   });
   it('defaults missing v5 concurrency without losing settings and validates the saved bound', () => {
     const saved = { ...defaultSettings, ai: { ...defaultSettings.ai, model: 'saved-model' }, search: { maxDecisions: 20, maxSearches: 12, deadlineMinutes: 10 } };

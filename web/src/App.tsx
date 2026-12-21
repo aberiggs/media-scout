@@ -99,7 +99,9 @@ export default function App() {
   const connectionHeading = !status?.ready
     ? { title: 'Setup needed', copy: 'Add the required services to get started.' }
     : prowlarrStale ? (health
-      ? { title: 'Connection status stale', copy: 'Showing the last known Prowlarr status; health check failed.' }
+      ? healthFailed
+        ? { title: 'Connection status stale', copy: 'Showing the last known Prowlarr status; health check failed.' }
+        : { title: 'Connection status paused', copy: 'Showing the last known Prowlarr status; checks are paused during search work or a provider cooldown.' }
       : { title: 'Connection status unavailable', copy: 'Health check failed; search still uses saved settings.' })
     : prowlarrRow.tone === 'ok' ? { title: 'Connected', copy: 'Search uses your saved Prowlarr and model settings.' }
     : prowlarrRow.tone === 'error' ? { title: 'Prowlarr unreachable', copy: 'Check the saved Prowlarr connection.' }

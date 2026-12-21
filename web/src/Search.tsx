@@ -288,7 +288,9 @@ export function SearchPage({ settings, searchId, searchRevision, active = true, 
   const prowlarrOk = Boolean(prowlarrSaved && health?.state === 'ok' && !healthStale)
   const searchHeading = !searchReady ? { title: 'Setup needed', copy: 'Add a Prowlarr URL, API key, and model API key in Settings.' }
     : healthStale ? (health
-      ? { title: 'Connection status stale', copy: 'Showing the last known Prowlarr status; health check failed.' }
+      ? healthFailed
+        ? { title: 'Connection status stale', copy: 'Showing the last known Prowlarr status; health check failed.' }
+        : { title: 'Connection status paused', copy: 'Showing the last known Prowlarr status; checks are paused during search work or a provider cooldown.' }
       : { title: 'Connection status unavailable', copy: 'Health check failed; search still uses saved settings.' })
     : health?.state === 'ok' ? { title: 'Ready to search', copy: 'Search uses your saved Prowlarr and model settings.' }
     : health?.state === 'error' ? { title: 'Prowlarr unreachable', copy: 'Check the saved Prowlarr connection in Settings.' }

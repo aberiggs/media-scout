@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 export type HealthState = 'ok' | 'error' | 'unknown' | 'unconfigured'
 export interface ServiceHealth { state: HealthState; message?: string; checkedAt?: string | null }
@@ -19,11 +19,11 @@ export function healthLabel(health: ServiceHealth): string {
   if (health.state === 'unconfigured') return health.message || 'Not configured'
   return health.message || 'Unknown'
 }
-export function shortHealthLabel(health: ServiceHealth): string {
-  if (health.state === 'ok') return 'Connected'
-  if (health.state === 'error') return 'Unreachable'
+export function shortHealthLabel(health: ServiceHealth, stale = false): string {
+  if (health.state === 'ok') return stale ? 'Connected (last known)' : 'Connected'
+  if (health.state === 'error') return stale ? 'Unreachable (last known)' : 'Unreachable'
   if (health.state === 'unconfigured') return 'Not configured'
-  return health.message === 'Checking…' ? 'Checking…' : 'Unknown'
+  return stale ? 'Unknown (last known)' : health.message === 'Checking…' ? 'Checking…' : 'Unknown'
 }
 export function formatHealthTime(checkedAt?: string | null): string {
   if (!checkedAt || !Number.isFinite(Date.parse(checkedAt))) return ''
@@ -38,12 +38,19 @@ export function HealthBadge({ health, className = '' }: { health: ServiceHealth;
 
 export function useHealth(enabled = true, pollMs = HEALTH_POLL_MS) {
   const [health, setHealth] = useState<HealthResponse | null>(null)
-  const refresh = useCallback(async () => {
+  const [failed, setFailed] = useState(false)
+  const generation = useRef(0)
+  const refresh = useCallback(async (invalidate = false) => {
+    const token = ++generation.current
+    if (invalidate) { setHealth(null); setFailed(false) }
     try {
       const response = await fetch('/api/v2/health')
-      if (!response.ok) return
-      setHealth(await response.json() as HealthResponse)
-    } catch { /* Keep the last known health when the daemon is temporarily unavailable. */ }
+      if (!response.ok) throw new Error()
+      const next = await response.json() as HealthResponse
+      if (generation.current === token) { setHealth(next); setFailed(false) }
+    } catch {
+      if (generation.current === token) setFailed(true)
+    }
   }, [])
   useEffect(() => {
     if (!enabled) return
@@ -60,13 +67,15 @@ export function useHealth(enabled = true, pollMs = HEALTH_POLL_MS) {
     const load = async () => {
       if (stopped || inFlight || !isVisible()) return
       inFlight = true
+      const token = ++generation.current
       try {
         const response = await fetch('/api/v2/health')
         if (!response.ok) throw new Error()
         const next = await response.json() as HealthResponse
-        if (!stopped) setHealth(next)
-      } catch { /* Keep the last known health; polling continues while visible. */ }
-      finally { inFlight = false; schedule() }
+        if (!stopped && generation.current === token) { setHealth(next); setFailed(false) }
+      } catch {
+        if (!stopped && generation.current === token) setFailed(true)
+      } finally { inFlight = false; schedule() }
     }
     const onVisibility = () => {
       clearTimer()
@@ -74,7 +83,7 @@ export function useHealth(enabled = true, pollMs = HEALTH_POLL_MS) {
     }
     void load()
     document.addEventListener('visibilitychange', onVisibility)
-    return () => { stopped = true; clearTimer(); document.removeEventListener('visibilitychange', onVisibility) }
+    return () => { stopped = true; ++generation.current; clearTimer(); document.removeEventListener('visibilitychange', onVisibility) }
   }, [enabled, pollMs])
-  return { health, refresh }
+  return { health, failed, refresh }
 }

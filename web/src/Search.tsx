@@ -64,7 +64,7 @@ function validConfirmation(value: any): value is Confirmation {
 }
 function items(values?: string[]) { return values?.length ? <ul className="semantic-list">{values.map((value, i) => <li key={`${value}-${i}`}>{value}</li>)}</ul> : <p className="field-hint">None reported</p> }
 
-export function SearchPage({ settings, searchId, searchRevision, active = true, onSearchStarted, health }: { settings: Settings; searchId?: string; searchRevision: number; active?: boolean; onSearchStarted(id: string, startingRevision: number): void; health?: ServiceHealth }) {
+export function SearchPage({ settings, searchId, searchRevision, active = true, onSearchStarted, health, healthFailed = false }: { settings: Settings; searchId?: string; searchRevision: number; active?: boolean; onSearchStarted(id: string, startingRevision: number): void; health?: ServiceHealth; healthFailed?: boolean }) {
   const [prompt, setPrompt] = useState('')
   const promptTooLong = prompt.length > MAX_SEARCH_PROMPT_LENGTH
   const [result, setResult] = useState<SearchResult | null>(null), [busy, setBusy] = useState(false)
@@ -283,8 +283,12 @@ export function SearchPage({ settings, searchId, searchRevision, active = true, 
   const searchReady = Boolean(settings.integrations.prowlarr.url.trim() && settings.integrations.prowlarr.apiKey.trim() && settings.ai.apiKey.trim() && settings.ai.model.trim() && settings.ai.baseUrl.trim())
   const prowlarrSaved = Boolean(settings.integrations.prowlarr.url.trim() && settings.integrations.prowlarr.apiKey.trim())
   const modelSaved = Boolean(settings.ai.apiKey.trim() && settings.ai.model.trim() && settings.ai.baseUrl.trim())
-  const prowlarrStatus = !prowlarrSaved ? 'Not configured' : health ? shortHealthLabel(health) : 'Checking…'
+  const prowlarrStatus = !prowlarrSaved ? 'Not configured' : health ? shortHealthLabel(health, healthFailed) : healthFailed ? 'Unknown' : 'Checking…'
+  const prowlarrOk = Boolean(prowlarrSaved && health?.state === 'ok' && !healthFailed)
   const searchHeading = !searchReady ? { title: 'Setup needed', copy: 'Add a Prowlarr URL, API key, and model API key in Settings.' }
+    : healthFailed ? (health
+      ? { title: 'Connection status stale', copy: 'Showing the last known Prowlarr status; health check failed.' }
+      : { title: 'Connection status unavailable', copy: 'Health check failed; search still uses saved settings.' })
     : health?.state === 'ok' ? { title: 'Ready to search', copy: 'Search uses your saved Prowlarr and model settings.' }
     : health?.state === 'error' ? { title: 'Prowlarr unreachable', copy: 'Check the saved Prowlarr connection in Settings.' }
     : health?.state === 'unconfigured' ? { title: 'Prowlarr not configured', copy: 'Add a Prowlarr URL and API key in Settings.' }
@@ -357,7 +361,7 @@ export function SearchPage({ settings, searchId, searchRevision, active = true, 
        {!!receipts.length && <section className="execution-receipts"><h3>Durable execution receipts</h3>{receipts.map(item=><ReceiptView key={item.executionId} receipt={item} plan={plan ?? { selections: [] }} candidates={byId}/>)}</section>}
     </section>}
   </div><aside className="search-rail" aria-label="Search information">
-    <section className="rail-card search-rail-status"><div className="search-rail-icon"><Waves size={17}/></div><strong>{searchHeading.title}</strong><p>{searchHeading.copy}</p><div className="search-checks"><span className={prowlarrSaved && health?.state === 'ok' ? 'configured' : ''}>{prowlarrSaved && health?.state === 'ok' ? <Check size={14}/> : <CircleAlert size={14}/>} Prowlarr {prowlarrStatus.toLowerCase()}</span><span className={modelSaved ? 'configured' : ''}>{modelSaved ? <Check size={14}/> : <CircleAlert size={14}/>} AI model {modelSaved ? 'set' : 'needed'}</span></div></section>
+    <section className="rail-card search-rail-status"><div className="search-rail-icon"><Waves size={17}/></div><strong>{searchHeading.title}</strong><p>{searchHeading.copy}</p><div className="search-checks"><span className={prowlarrOk ? 'configured' : ''}>{prowlarrOk ? <Check size={14}/> : <CircleAlert size={14}/>} Prowlarr {prowlarrStatus.toLowerCase()}</span><span className={modelSaved ? 'configured' : ''}>{modelSaved ? <Check size={14}/> : <CircleAlert size={14}/>} AI model {modelSaved ? 'set' : 'needed'}</span></div></section>
   </aside>
   {confirmation && active && <div className="ops-dialog-backdrop" onMouseDown={event => { if (!execBusy && event.target === event.currentTarget) closeConfirmation() }}><div ref={dialog} className="ops-dialog ops-execution-dialog" role="dialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-description">
      <header className="ops-dialog-head"><div><h2 id="confirm-title">Confirm whole release set</h2><p id="confirm-description">This confirms every release below. No episode assignment is required.</p></div><button className="icon-button" type="button" aria-label="Close confirmation" disabled={execBusy} onClick={closeConfirmation}><X size={17}/></button></header>

@@ -20,7 +20,7 @@ const clearProwlarrClients = (settings: Settings): Settings => ({
 
 export default function App() {
   const [page, setPage] = useState<Page>(pageFromHash), [selectedSearch, setSelectedSearch] = useState<{ id?: string; revision: number }>({ revision: 0 })
-  const { health, refresh: refreshHealth } = useHealth(page !== 'activity')
+  const { health, failed: healthFailed, refresh: refreshHealth } = useHealth(page !== 'activity')
   const selectionRevision = useRef(0)
   const [settings, setSettings] = useState<Settings>(defaults), [committed, setCommitted] = useState<Settings | null>(null), [status, setStatus] = useState<SettingsEnvelope['status'] | null>(null)
   const [loading, setLoading] = useState(true), [saving, setSaving] = useState(false), [message, setMessage] = useState(''), [messageIsError, setMessageIsError] = useState(false), [saved, setSaved] = useState('')
@@ -54,7 +54,7 @@ export default function App() {
     const connectionChanged = Boolean(committed && differentIntegrationConnection(savedSettings, committed))
     const sourceChanged = Boolean(committed && differentProwlarrSource(savedSettings, committed))
     if (sourceChanged) setClientListRevision(value => value + 1)
-    if (connectionChanged) void refreshHealth()
+    if (connectionChanged) void refreshHealth(true)
     setCommitted(savedSettings)
     setSettings(draft => {
       if (!preserveDraft) return savedSettings
@@ -91,12 +91,15 @@ export default function App() {
   const modelConfigured = Boolean(committed?.ai.apiKey.trim() && committed.ai.model.trim() && committed.ai.baseUrl.trim())
   const sonarrConfigured = Boolean(committed?.integrations.sonarr.url.trim() && committed.integrations.sonarr.apiKey.trim())
   const radarrConfigured = Boolean(committed?.integrations.radarr.url.trim() && committed.integrations.radarr.apiKey.trim())
-  const prowlarrRow = statusRow(prowlarrConfigured, serviceHealth(health, 'prowlarr'))
-  const sonarrRow = statusRow(sonarrConfigured, serviceHealth(health, 'sonarr'))
-  const radarrRow = statusRow(radarrConfigured, serviceHealth(health, 'radarr'))
-  const requiredConnected = Boolean(status?.ready) && prowlarrRow.tone === 'ok'
+  const prowlarrRow = statusRow(prowlarrConfigured, health?.services?.prowlarr, healthFailed)
+  const sonarrRow = statusRow(sonarrConfigured, health?.services?.sonarr, healthFailed)
+  const radarrRow = statusRow(radarrConfigured, health?.services?.radarr, healthFailed)
+  const requiredConnected = Boolean(status?.ready) && !healthFailed && prowlarrRow.tone === 'ok'
   const connectionHeading = !status?.ready
     ? { title: 'Setup needed', copy: 'Add the required services to get started.' }
+    : healthFailed ? (health
+      ? { title: 'Connection status stale', copy: 'Showing the last known Prowlarr status; health check failed.' }
+      : { title: 'Connection status unavailable', copy: 'Health check failed; search still uses saved settings.' })
     : prowlarrRow.tone === 'ok' ? { title: 'Connected', copy: 'Search uses your saved Prowlarr and model settings.' }
     : prowlarrRow.tone === 'error' ? { title: 'Prowlarr unreachable', copy: 'Check the saved Prowlarr connection.' }
     : prowlarrRow.status === 'Not configured' ? { title: 'Prowlarr not configured', copy: 'Add a Prowlarr URL and API key in Settings.' }
@@ -108,7 +111,7 @@ export default function App() {
       <main className="page-wrap" id={page}>
         <UnsavedNotice dirty={Boolean(committed) && dirty}/>
         {committed && <div id="search-workspace" hidden={page !== 'search'} aria-hidden={page !== 'search'}>
-          <SearchPage settings={committed} searchId={selectedSearch.id} searchRevision={selectedSearch.revision} active={page === 'search'} onSearchStarted={searchStarted} health={serviceHealth(health, 'prowlarr')}/>
+          <SearchPage settings={committed} searchId={selectedSearch.id} searchRevision={selectedSearch.revision} active={page === 'search'} onSearchStarted={searchStarted} health={health?.services?.prowlarr} healthFailed={healthFailed}/>
         </div>}
         {page === 'search' && !committed && <SettingsUnavailable loading={loading} message={message} retry={() => void load()}/>}
         {page === 'activity' && <ActivityPage onOpenSearch={openSearch}/>}
@@ -194,9 +197,14 @@ const settingsFieldLabels: Record<string, string> = {
   'search.maxDecisions': 'Model decisions', 'search.maxSearches': 'Indexer searches', 'search.deadlineMinutes': 'Time limit (minutes)', 'search.concurrentSearches': 'Concurrent searches',
 }
 const numericValue = (value: string): number => value.trim() === '' ? Number.NaN : Number(value)
-function statusRow(configured: boolean, health: ServiceHealth): { status: string; tone: 'ok' | 'error' | 'idle' } {
+function statusRow(configured: boolean, health: ServiceHealth | undefined, failed: boolean): { status: string; tone: 'ok' | 'error' | 'idle' } {
   if (!configured) return { status: 'Not configured', tone: 'idle' }
-  return { status: shortHealthLabel(health), tone: health.state === 'ok' ? 'ok' : health.state === 'error' ? 'error' : 'idle' }
+  if (!health) return failed ? { status: 'Unknown', tone: 'idle' } : { status: 'Checking…', tone: 'idle' }
+  if (health.state === 'unconfigured') return { status: 'Not configured', tone: 'idle' }
+  return {
+    status: shortHealthLabel(health, failed),
+    tone: health.state === 'ok' ? (failed ? 'idle' : 'ok') : health.state === 'error' ? 'error' : 'idle',
+  }
 }
 function Group({ title, fields, update, health }: { title: string; fields: Array<[string, string, string]>; update(key: string, value: string): void; health?: ServiceHealth }) { const Icon = title === 'Prowlarr' ? Waves : title === 'Sonarr' ? Tv : title === 'Radarr' ? Film : Bot; const saved = fields.every(([, value]) => value.trim()); return <div className="service-block"><div className="service-heading"><span className={`service-symbol ${title.toLowerCase()}-symbol`}><Icon size={17}/></span><div><h3>{title}</h3><p>{title === 'Prowlarr' ? 'Indexer manager and download routes' : title === 'Sonarr' ? 'Optional TV library' : title === 'Radarr' ? 'Optional movie library' : 'Ranking and search decisions'}</p></div>{health ? <HealthBadge health={health} className="service-health"/> : <span className={`service-badge ${saved ? 'configured' : ''}`}><span/>{saved ? 'Set' : 'Needs setup'}</span>}</div><div className="field-grid">{fields.map(([label, value, key]) => <Field key={key} label={label} value={value} onChange={value => update(key, value)}/>)}</div></div> }
 function StatusRow({ label, status, tone }: { label: string; status: string; tone: 'ok' | 'error' | 'idle' }) { return <div className="check-row"><span className={`check-status ${tone === 'ok' ? 'done' : tone === 'error' ? 'error' : ''}`}>{tone === 'ok' ? <Check size={11}/> : <span/>}</span><span>{label}</span><span className={`check-label ${tone === 'ok' ? 'complete' : tone === 'error' ? 'error' : ''}`}>{status}</span></div> }

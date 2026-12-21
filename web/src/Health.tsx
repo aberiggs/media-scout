@@ -19,6 +19,12 @@ export function healthLabel(health: ServiceHealth): string {
   if (health.state === 'unconfigured') return health.message || 'Not configured'
   return health.message || 'Unknown'
 }
+export function shortHealthLabel(health: ServiceHealth): string {
+  if (health.state === 'ok') return 'Connected'
+  if (health.state === 'error') return 'Unreachable'
+  if (health.state === 'unconfigured') return 'Not configured'
+  return health.message === 'Checking…' ? 'Checking…' : 'Unknown'
+}
 export function formatHealthTime(checkedAt?: string | null): string {
   if (!checkedAt || !Number.isFinite(Date.parse(checkedAt))) return ''
   return new Date(checkedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })

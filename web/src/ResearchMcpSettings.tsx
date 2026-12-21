@@ -114,7 +114,7 @@ export function ResearchMcpSettings({ health = [], onRefreshHealth }: { health?:
               <strong>{server.name}</strong>
               <HealthBadge health={connection}/>
               <span>{!server.enabled ? 'Disabled' : server.toolNames.length
-                ? `Saved tools · ${server.toolNames.length} ${server.toolNames.length === 1 ? 'tool' : 'tools'}` : 'No tools available; Scout retries at the next search'}</span>
+                ? `Cached tools · ${server.toolNames.length} ${server.toolNames.length === 1 ? 'tool' : 'tools'}` : 'No tools available; Scout retries at the next search'}</span>
               <code>{server.url}</code>{server.credentialConfigured && <span>Credential saved · value hidden</span>}
             </div>
             <div className="research-actions">

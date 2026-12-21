@@ -190,8 +190,11 @@ h1 { color: #f0f2ef; font-family: var(--display); font-size: clamp(1.875rem, 3vw
 .check-status { display: grid; width: 14px; height: 14px; place-items: center; border: 1px solid #4b4438; border-radius: 50%; color: #142019; }
 .check-status > span { width: 4px; height: 4px; border-radius: 50%; background: #a8875c; }
 .check-status.done { border-color: #76bf91; background: #76bf91; }
+.check-status.error { border-color: #6e443d; }
+.check-status.error > span { background: #d07d6d; }
 .check-label { margin-left: auto; color: #a4aea6; font-family: var(--mono); font-size: var(--type-small); }
 .check-label.complete { color: #82bd96; }
+.check-label.error { color: #e0a194; }
 .missing-note { margin: 11px -1px -2px; padding-top: 10px; border-top: 1px solid #2a2f2c; color: #c3ad8a; font-size: var(--type-small); line-height: 1.5; }
 .cycle-card { position: relative; padding-left: 45px; }
 .rail-icon { position: absolute; top: 15px; left: 15px; display: grid; width: 21px; height: 21px; place-items: center; color: #95c8a7; }

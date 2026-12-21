@@ -9,6 +9,10 @@ type Page = 'search' | 'activity' | 'automation' | 'settings'
 function pageFromHash(): Page { const value = location.hash.slice(1); return ['activity', 'automation', 'settings'].includes(value) ? value as Page : 'search' }
 const differentProwlarrSource = (a: Settings, b: Settings) =>
   a.integrations.prowlarr.url !== b.integrations.prowlarr.url || a.integrations.prowlarr.apiKey !== b.integrations.prowlarr.apiKey
+const clearProwlarrClients = (settings: Settings): Settings => ({
+  ...settings,
+  integrations: { ...settings.integrations, prowlarr: { ...settings.integrations.prowlarr, tvClientId: null, movieClientId: null } },
+})
 
 export default function App() {
   const [page, setPage] = useState<Page>(pageFromHash), [selectedSearch, setSelectedSearch] = useState<{ id?: string; revision: number }>({ revision: 0 })
@@ -27,7 +31,8 @@ export default function App() {
   }, [])
   useEffect(() => { void load(); const change = () => setPage(pageFromHash()); window.addEventListener('hashchange', change); return () => window.removeEventListener('hashchange', change) }, [load])
   async function persist(next: Settings, preserveDraft = false) {
-    const response = await fetch('/api/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(next) })
+    const requestBody = committed && differentProwlarrSource(next, committed) ? clearProwlarrClients(next) : next
+    const response = await fetch('/api/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(requestBody) })
     if (!response.ok) {
       let payload: { issues?: Array<{ path?: Array<string | number>; message?: string }> } = {}
       try { payload = await response.json() } catch { /* The server may return a non-JSON proxy error. */ }
@@ -41,9 +46,14 @@ export default function App() {
     }
     const envelope = await response.json() as SettingsEnvelope
     const savedSettings = mergeSettings(envelope.settings)
-    if (committed && differentProwlarrSource(savedSettings, committed)) setClientListRevision(value => value + 1)
+    const sourceChanged = Boolean(committed && differentProwlarrSource(savedSettings, committed))
+    if (sourceChanged) setClientListRevision(value => value + 1)
     setCommitted(savedSettings)
-    setSettings(draft => preserveDraft ? { ...draft, monitoring: { ...draft.monitoring, enabled: draft.monitoring.enabled === committed?.monitoring.enabled ? savedSettings.monitoring.enabled : draft.monitoring.enabled } } : savedSettings)
+    setSettings(draft => {
+      if (!preserveDraft) return savedSettings
+      const preserved: Settings = { ...draft, monitoring: { ...draft.monitoring, enabled: draft.monitoring.enabled === committed?.monitoring.enabled ? savedSettings.monitoring.enabled : draft.monitoring.enabled } }
+      return sourceChanged || differentProwlarrSource(preserved, savedSettings) ? clearProwlarrClients(preserved) : preserved
+    })
     setStatus(envelope.status); setSaved(JSON.stringify(savedSettings))
   }
   async function save(event: FormEvent) {
@@ -86,7 +96,7 @@ export default function App() {
            {message && <div className={`notice ${messageIsError ? 'notice-error' : 'notice-success'}`} role={messageIsError ? 'alert' : 'status'}>{messageIsError ? <CircleAlert size={17}/> : <CheckCircle2 size={17}/>}<span>{message}</span></div>}
           {loading ? <p role="status">Loading settings…</p> : <form id="settings-form" onSubmit={save}><div className="content-grid"><div className="settings-stack">
              <Section title="Search services" description="Connect the indexers and model Scout uses to find and compare releases." icon={<SearchIcon size={18}/>}>
-              <Group title="Prowlarr" fields={[["Prowlarr URL", settings.integrations.prowlarr.url, 'url'], ["Prowlarr API key", settings.integrations.prowlarr.apiKey, 'apiKey']]} update={(key, value) => setSettings(s => ({ ...s, integrations: { ...s.integrations, prowlarr: { ...s.integrations.prowlarr, [key]: value } } }))}/>
+              <Group title="Prowlarr" fields={[["Prowlarr URL", settings.integrations.prowlarr.url, 'url'], ["Prowlarr API key", settings.integrations.prowlarr.apiKey, 'apiKey']]} update={(key, value) => setSettings(s => ({ ...s, integrations: { ...s.integrations, prowlarr: { ...s.integrations.prowlarr, [key]: value, ...(key === 'url' || key === 'apiKey' ? { tvClientId: null, movieClientId: null } : {}) } } }))}/>
               <Group title="AI model" fields={[["AI API key", settings.ai.apiKey, 'apiKey'], ["Model", settings.ai.model, 'model'], ["AI API base URL", settings.ai.baseUrl, 'baseUrl']]} update={(key, value) => setSettings(s => ({ ...s, ai: { ...s.ai, [key]: value } }))}/>
             </Section>
              <Section title="Optional library connections" description="Connect Sonarr or Radarr to search from your existing library." icon={<Film size={18}/>}>

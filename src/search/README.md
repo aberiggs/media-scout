@@ -240,6 +240,30 @@ If Scout reaches the Prowlarr API through a reverse proxy, configure at least **
 
 The retired `/api/v2/submissions` mutation route returns `410`; release-set execution uses `/api/v2/executions/*`. For an unsupported older database format, see the [upgrade warning](../../README.md#install).
 
+## Connection health
+
+`GET /api/v2/health` returns cached connection state for the saved services and research MCP servers:
+```json
+{"services":{"prowlarr":{"state":"ok","message":"Connected","checkedAt":"2026-12-21T12:00:00.000Z"},"sonarr":{"state":"error","message":"Unreachable","checkedAt":"2026-12-21T12:00:00.000Z"},"radarr":{"state":"unconfigured","message":"Not configured","checkedAt":null}},"researchMcp":[{"id":"server-id","state":"unknown","message":"Not checked yet","checkedAt":null}]}
+```
+States are `ok`, `error`, `unknown`, and `unconfigured`. Prowlarr uses
+`/api/v1/system/status`; Sonarr and Radarr use `/api/v3/system/status` with a
+3-second timeout. Probe bodies are ignored, and responses never include
+credentials, URLs, or raw upstream bodies. Results are cached per saved source
+for 15 seconds. Probes are skipped while search work, an Arr poll, or a provider
+cooldown is active; the cached last-known state (marked `stale: true`) or
+`unknown` is returned instead.
+Reading Activity or Automation never probes. Health probes never change search
+state, queues, or provider deadlines.
+
+Research MCP health is the cached last-known result from Connect or an explicit
+`POST /api/v2/health/research/:id` check, which uses the existing bounded
+connect/discovery budget and stores a safe state and timestamp. Ordinary health
+reads never contact research servers. The UI polls health only while the tab is
+visible and does not poll it from Activity; research checks are manual. A
+successful Connect or check updates the last-known result, and a down server
+shows its last-known state until checked again.
+
 The public Media Scout stdio adapter remains available and uses SDK v2. It is separate from this read-only internal server and does not expose recursive agent tools.
 
 Implementation map:

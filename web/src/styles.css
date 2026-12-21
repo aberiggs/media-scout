@@ -138,6 +138,17 @@ h1 { color: #f0f2ef; font-family: var(--display); font-size: clamp(1.875rem, 3vw
 .service-badge > span { width: 5px; height: 5px; border-radius: 50%; background: #8e7654; }
 .service-badge.configured { color: #91c6a4; }
 .service-badge.configured > span { background: #7ecb99; }
+.health-badge { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px 5px; color: #aab4ac; font-family: var(--mono); font-size: var(--type-small); }
+.health-badge small { color: inherit; font: inherit; opacity: .82; }
+.health-dot { width: 5px; height: 5px; flex: none; border-radius: 50%; background: #8e7654; }
+.health-badge.health-ok { color: #91c6a4; }
+.health-badge.health-ok .health-dot { background: #7ecb99; }
+.health-badge.health-error { color: #e0a194; }
+.health-badge.health-error .health-dot { background: #d07d6d; }
+.health-badge.health-unknown { color: #c4b58f; }
+.service-health { margin-left: auto; }
+.search-health { display: flex; align-items: center; gap: 7px; }
+.search-health > span:first-child { color: #a5b0a7; }
 .field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 15px 13px; }
 .field { display: flex; min-width: 0; flex-direction: column; align-items: stretch; gap: 6px; }
 .field > label { color: #c1c9c2; font-size: var(--type-label); font-weight: 600; }
@@ -179,8 +190,11 @@ h1 { color: #f0f2ef; font-family: var(--display); font-size: clamp(1.875rem, 3vw
 .check-status { display: grid; width: 14px; height: 14px; place-items: center; border: 1px solid #4b4438; border-radius: 50%; color: #142019; }
 .check-status > span { width: 4px; height: 4px; border-radius: 50%; background: #a8875c; }
 .check-status.done { border-color: #76bf91; background: #76bf91; }
+.check-status.error { border-color: #6e443d; }
+.check-status.error > span { background: #d07d6d; }
 .check-label { margin-left: auto; color: #a4aea6; font-family: var(--mono); font-size: var(--type-small); }
 .check-label.complete { color: #82bd96; }
+.check-label.error { color: #e0a194; }
 .missing-note { margin: 11px -1px -2px; padding-top: 10px; border-top: 1px solid #2a2f2c; color: #c3ad8a; font-size: var(--type-small); line-height: 1.5; }
 .cycle-card { position: relative; padding-left: 45px; }
 .rail-icon { position: absolute; top: 15px; left: 15px; display: grid; width: 21px; height: 21px; place-items: center; color: #95c8a7; }

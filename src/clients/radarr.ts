@@ -1,4 +1,4 @@
-import { Http } from '../http';
+import { Http, type HttpRequestOptions } from '../http';
 import { getAllQueueRecords } from './arr-queue';
 import { type Movie, movieListSchema, radarrQueuePageSchema, type RadarrQueueRecord } from '../types/radarr';
 import { qualityProfileListSchema, type QualityProfile } from '../types/quality-profile';
@@ -23,5 +23,10 @@ export class RadarrClient {
 
   getQualityProfiles(): Promise<QualityProfile[]> {
     return this.http.getJson('/api/v3/qualityprofile').then(qualityProfileListSchema.parse);
+  }
+
+  /** Lightweight connectivity probe; response body is intentionally ignored. */
+  async getSystemStatus(options?: HttpRequestOptions): Promise<void> {
+    await this.http.getJson('/api/v3/system/status', undefined, options);
   }
 }

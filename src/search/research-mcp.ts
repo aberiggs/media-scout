@@ -6,6 +6,7 @@ import { isRegularExecuteTool, type Tool } from '@openrouter/agent';
 import { createMCPTools, MCPError, rehydrateMCPTools, type MCPToolsHandle, type SerializedMCPServer } from '@openrouter/agent/mcp';
 import { Agent } from 'undici';
 import type { SearchStore } from './store';
+import { safeResearchHealthError, type ResearchHealth } from './health';
 
 const forbiddenHeaders = new Set([
   'accept', 'accept-encoding', 'authorization', 'connection', 'content-length', 'content-type', 'cookie',
@@ -45,7 +46,8 @@ export interface ResearchMcpServer {
 }
 export type DiscoveredTool = { name: string; description: string };
 type Credential = { header: string; value: string };
-type StoredServer = { id: string; name: string; url: string; enabled: boolean; credential?: Credential; discoveredTools?: DiscoveredTool[]; modelPrefix?:string };
+type StoredHealth = { state: 'ok' | 'error'; message?: string; checkedAt: string };
+type StoredServer = { id: string; name: string; url: string; enabled: boolean; credential?: Credential; discoveredTools?: DiscoveredTool[]; modelPrefix?:string; health?: StoredHealth };
 type ToolDefinition = Awaited<ReturnType<MCPToolsHandle['serialize']>>['tools'][number];
 const settingKey = 'research-mcp-servers-v1';
 function stableJson(value: unknown): string {
@@ -73,6 +75,37 @@ function publicRecord(row: StoredServer): ResearchMcpServer {
 }
 export function listResearchServers(store: SearchStore): ResearchMcpServer[] {
   return records(store).map(publicRecord);
+}
+function researchHealthForRow(row: StoredServer): ResearchHealth {
+  if (!row.enabled) return { id: row.id, state: 'unconfigured', message: 'Disabled', checkedAt: row.health?.checkedAt ?? null };
+  if (!row.health) return { id: row.id, state: 'unknown', message: 'Not checked yet', checkedAt: null };
+  return { id: row.id, state: row.health.state, ...(row.health.message ? { message: row.health.message } : {}), checkedAt: row.health.checkedAt };
+}
+/** Cached last-known health only; never opens a connection. */
+export function listResearchHealth(store: SearchStore): ResearchHealth[] {
+  return records(store).map(researchHealthForRow);
+}
+/** Explicit manual check with the same bounded discovery budget as Connect. */
+export async function checkResearchServer(store: SearchStore, id: string): Promise<ResearchHealth> {
+  const all = records(store), prior = all.find(row => row.id === id);
+  if (!prior) throw new Error('not-found');
+  if (!prior.enabled) return researchHealthForRow(prior);
+  let result: { state: 'ok' | 'error'; message?: string };
+  try {
+    const definitions = await discoverDefinitions(prior);
+    if (!definitions.length) throw new Error('research-no-usable-tools');
+    result = { state: 'ok' };
+  } catch (error) {
+    result = { state: 'error', message: safeResearchHealthError(error) };
+  }
+  const checkedAt = new Date().toISOString();
+  const latest = records(store), current = latest.find(row => row.id === id);
+  if (!current) throw new Error('not-found');
+  if (stableJson(connectionIdentity(current)) !== stableJson(connectionIdentity(prior))) throw new Error('research-settings-changed');
+  if (stableJson(current.health ?? null) !== stableJson(prior.health ?? null)) return researchHealthForRow(current);
+  const health: StoredHealth = { ...result, checkedAt };
+  store.setSetting(settingKey, latest.map(row => row.id === id ? { ...row, health } : row));
+  return researchHealthForRow({ ...current, health });
 }
 function sameCredential(a: Credential | undefined, b: Credential | undefined) {
   return a?.header === b?.header && a?.value === b?.value;
@@ -121,9 +154,9 @@ export async function saveResearchServer(store: SearchStore, id: string | undefi
   while (usedPrefixes.has(modelPrefix) && idLength < idCompact.length) modelPrefix = `research_${readable}_${idCompact.slice(0, ++idLength)}_`;
   const unchangedSettings = !!prior && unchangedConnection && prior.enabled === input.enabled && prior.name === input.name;
   let discoveredTools = unchangedConnection ? prior?.discoveredTools : undefined;
-  const row: StoredServer = { id: idValue, name: input.name, url, enabled: input.enabled, modelPrefix, ...(credential ? { credential } : {}), ...(discoveredTools ? { discoveredTools } : {}) };
   // Re-submitting an unchanged enabled record is the explicit reconnect action.
   const needsConnect = input.enabled && (!unchangedConnection || !prior?.enabled || unchangedSettings);
+  const row: StoredServer = { id: idValue, name: input.name, url, enabled: input.enabled, modelPrefix, ...(credential ? { credential } : {}), ...(discoveredTools ? { discoveredTools } : {}) };
   if (needsConnect) {
     const definitions = await discoverDefinitions(row);
     if (!definitions.length) throw new Error('research-no-usable-tools');
@@ -140,6 +173,10 @@ export async function saveResearchServer(store: SearchStore, id: string | undefi
     // Keep that cache for a non-connecting edit; a reconnect keeps its new discovery.
     if (!needsConnect && unchangedConnection) row.discoveredTools = current.discoveredTools;
   } else if (latest.length >= 12) throw new Error('server-limit');
+  const health: StoredHealth | undefined = needsConnect
+    ? { state: 'ok', checkedAt: new Date().toISOString() }
+    : unchangedConnection ? prior?.health : undefined;
+  if (health) row.health = health;
   store.setSetting(settingKey, latest.filter(existing => existing.id !== id).concat(row));
   return publicRecord(row);
 }

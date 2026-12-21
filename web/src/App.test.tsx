@@ -11,6 +11,7 @@ Object.defineProperty(globalThis, 'IS_REACT_ACT_ENVIRONMENT', { configurable: tr
 Object.defineProperty(globalThis, 'requestAnimationFrame', { configurable: true, value: (callback: FrameRequestCallback) => window.setTimeout(() => callback(0), 0) })
 const { act, cleanup, fireEvent, render, screen, within, waitFor } = await import('@testing-library/react')
 const { default: App } = await import('./App')
+const { useHealth, shortHealthLabel } = await import('./Health')
 const originalFetch = globalThis.fetch
 const originalCrypto = globalThis.crypto
 const env = { settings: defaults, status: { ready: false, missing: [], monitoringEnabled: false, cycleRunning: false } }
@@ -273,7 +274,7 @@ it('connects a research MCP from a pasted URL in one request', async () => {
   fireEvent.click(await screen.findByRole('button', { name: 'Add a research service' }))
   fireEvent.change(screen.getByLabelText('MCP URL'), { target: { value: 'https://research.example/mcp' } })
   fireEvent.click(screen.getByRole('button', { name: 'Connect' }))
-  assert.ok(await screen.findByText('Saved tools · 1 tool'))
+  assert.ok(await screen.findByText('Cached tools · 1 tool'))
   const writes = calls.filter(call => call.init?.method === 'POST')
   assert.equal(writes.length, 1)
   assert.equal(writes[0]!.url, '/api/research-mcp')
@@ -1210,11 +1211,282 @@ it('keeps Settings sections scannable and distinguishes required from optional s
   globalThis.fetch = async input => String(input) === '/api/settings' ? Response.json(env) : Response.json({ items: [] })
   render(<App />)
   assert.ok(await screen.findByRole('heading', { name: 'Search services' }))
-  assert.ok(screen.getByRole('complementary', { name: 'Instance information' }))
-  assert.equal(screen.getAllByText('Optional').length, 2)
+  assert.ok(screen.getByRole('heading', { name: 'Optional library connections' }))
+  const sidebar = screen.getByRole('complementary', { name: 'Instance information' })
+  assert.equal(within(sidebar).getAllByText('Not configured').length, 3)
+  assert.ok(within(sidebar).getByText('Missing'))
   assert.ok(screen.getByRole('button', { name: 'Reveal Prowlarr API key' }))
   assert.ok(screen.getByRole('spinbutton', { name: /Search-only retry \(minutes\)/ }))
   assert.ok(screen.getByRole('spinbutton', { name: /Delay after air time \(minutes\)/ }))
+})
+
+it('shows live connection health with checked timestamps in Settings instead of Configured labels', async () => {
+  window.history.replaceState(null, '', '/#settings')
+  const checkedAt = '2026-12-21T12:00:00Z'
+  const configured = structuredClone(defaults)
+  configured.integrations.prowlarr = { url: 'http://prowlarr.test', apiKey: 'key', tvClientId: null, movieClientId: null }
+  configured.integrations.sonarr = { url: 'http://sonarr.test', apiKey: 'key' }
+  globalThis.fetch = async input => {
+    const url = String(input)
+    if (url === '/api/settings') return Response.json({ ...env, settings: configured })
+    if (url === '/api/v2/health') return Response.json({
+      services: {
+        prowlarr: { state: 'ok', message: 'Connected', checkedAt },
+        sonarr: { state: 'error', message: 'Unreachable', checkedAt },
+        radarr: { state: 'unconfigured', message: 'Not configured', checkedAt: null },
+      },
+      researchMcp: [],
+    })
+    if (url === '/api/research-mcp') return Response.json({ servers: [] })
+    if (url === '/api/v2/download-clients') return Response.json({ items: [] })
+    return Response.json({ items: [] })
+  }
+  render(<App />)
+  await screen.findByRole('heading', { name: 'Search services' })
+  assert.ok((await screen.findAllByText(/Connected/)).length >= 1)
+  assert.ok(screen.getAllByText(/Unreachable/).length >= 1)
+  assert.ok(screen.getAllByText(/checked/).length >= 2)
+  assert.ok(screen.getAllByText(/Not configured/).length >= 1)
+  assert.equal(screen.queryByText('Configured'), null)
+  const sidebar = screen.getByRole('complementary', { name: 'Instance information' })
+  assert.equal(within(sidebar).getByText('Connected').textContent, 'Connected')
+  assert.ok(within(sidebar).getByText('Unreachable'))
+  assert.ok(within(sidebar).getByText('Not configured'))
+  assert.equal(within(sidebar).queryByText('Saved'), null)
+})
+
+it('shows cached research health and checks a server manually without blocking the page', async () => {
+  window.history.replaceState(null, '', '/#settings')
+  let state: 'error' | 'ok' = 'error'
+  const checks: string[] = []
+  globalThis.fetch = async (input, init) => {
+    const url = String(input)
+    if (url === '/api/settings') return Response.json(env)
+    if (url === '/api/research-mcp' && !init?.method) return Response.json({ servers: [{ id: 'srv-1', name: 'Catalog', url: 'http://catalog.test/mcp', enabled: true, credentialConfigured: false, toolNames: ['research_catalog_1234_lookup'] }] })
+    if (url === '/api/v2/health') return Response.json({ services: {}, researchMcp: [{ id: 'srv-1', state, ...(state === 'error' ? { message: 'Connection failed' } : {}), checkedAt: '2026-12-21T12:00:00Z' }] })
+    if (url === '/api/v2/health/research/srv-1' && init?.method === 'POST') {
+      checks.push(url); state = 'ok'
+      return Response.json({ id: 'srv-1', state: 'ok', checkedAt: '2026-12-21T12:05:00Z' })
+    }
+    return Response.json({ items: [] })
+  }
+  render(<App />)
+  assert.ok(await screen.findByText(/Connection failed/))
+  assert.ok(screen.getByText(/checked/))
+  fireEvent.click(screen.getByRole('button', { name: 'Check now' }))
+  await waitFor(() => assert.deepEqual(checks, ['/api/v2/health/research/srv-1']))
+  assert.ok(await screen.findByText('Catalog is connected.'))
+  assert.ok(await screen.findByText(/Connected/))
+})
+
+it('polls health only while the tab is visible and does not poll it from Activity', async () => {
+  window.history.replaceState(null, '', '/#settings')
+  let healthCalls = 0
+  globalThis.fetch = async input => {
+    const url = String(input)
+    if (url === '/api/settings') return Response.json(env)
+    if (url === '/api/v2/health') { healthCalls++; return Response.json({ services: {}, researchMcp: [] }) }
+    if (url === '/api/research-mcp') return Response.json({ servers: [] })
+    if (url === '/api/v2/download-clients') return Response.json({ items: [] })
+    return Response.json({ items: [], total: 0 })
+  }
+  const original = Object.getOwnPropertyDescriptor(document, 'visibilityState')
+  let visible = true
+  Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visible ? 'visible' : 'hidden' })
+  try {
+    render(<App />)
+    await waitFor(() => assert.equal(healthCalls, 1))
+    visible = false
+    document.dispatchEvent(new dom.window.Event('visibilitychange'))
+    await new Promise(resolve => setTimeout(resolve, 40))
+    assert.equal(healthCalls, 1)
+    visible = true
+    document.dispatchEvent(new dom.window.Event('visibilitychange'))
+    await waitFor(() => assert.equal(healthCalls, 2))
+    cleanup()
+    window.history.replaceState(null, '', '/#activity')
+    render(<App />)
+    await new Promise(resolve => setTimeout(resolve, 40))
+    assert.equal(healthCalls, 2)
+  } finally {
+    if (original) Object.defineProperty(document, 'visibilityState', original)
+    else delete (document as any).visibilityState
+  }
+})
+
+it('stops health polling while hidden and does not duplicate loops across rapid visibility changes', async () => {
+  let calls = 0, delayed = true, release!: () => void
+  globalThis.fetch = async () => {
+    calls++
+    if (delayed) { delayed = false; await new Promise<void>(resolve => { release = resolve }) }
+    return Response.json({ services: { prowlarr: { state: 'ok', message: 'Connected', checkedAt: null } }, researchMcp: [] })
+  }
+  const original = Object.getOwnPropertyDescriptor(document, 'visibilityState')
+  let visible = true
+  Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visible ? 'visible' : 'hidden' })
+  function Probe() {
+    const { health } = useHealth(true, 30)
+    return <span>{health?.services?.prowlarr?.message ?? 'waiting'}</span>
+  }
+  try {
+    render(<Probe/>)
+    await waitFor(() => assert.equal(calls, 1))
+    visible = false; document.dispatchEvent(new dom.window.Event('visibilitychange'))
+    visible = true; document.dispatchEvent(new dom.window.Event('visibilitychange'))
+    release()
+    await waitFor(() => assert.equal(calls, 2), { timeout: 1000 })
+    await new Promise(resolve => setTimeout(resolve, 100))
+    assert.ok(calls <= 6, `rapid visibility changes must not duplicate the polling loop (calls=${calls})`)
+    visible = false; document.dispatchEvent(new dom.window.Event('visibilitychange'))
+    const paused = calls
+    await new Promise(resolve => setTimeout(resolve, 100))
+    assert.equal(calls, paused, 'hidden tab must stop polling')
+  } finally {
+    if (original) Object.defineProperty(document, 'visibilityState', original)
+    else delete (document as any).visibilityState
+  }
+})
+
+it('shows unavailable connection status when health requests fail without a prior result', async () => {
+  window.history.replaceState(null, '', '/#settings')
+  const configured = structuredClone(defaults)
+  configured.integrations.prowlarr = { url: 'http://prowlarr.test', apiKey: 'key', tvClientId: null, movieClientId: null }
+  configured.ai = { ...configured.ai, apiKey: 'key', model: 'model', baseUrl: 'http://model.test' }
+  globalThis.fetch = async input => {
+    const url = String(input)
+    if (url === '/api/settings') return Response.json({ ...env, settings: configured, status: { ready: true, missing: [], monitoringEnabled: false, cycleRunning: false } })
+    if (url === '/api/v2/health') return new Response('', { status: 503 })
+    if (url === '/api/research-mcp') return Response.json({ servers: [] })
+    if (url === '/api/v2/download-clients') return Response.json({ items: [] })
+    return Response.json({ items: [] })
+  }
+  render(<App />)
+  const sidebar = await screen.findByRole('complementary', { name: 'Instance information' })
+  assert.ok(await within(sidebar).findByText('Connection status unavailable'))
+  assert.ok(within(sidebar).getByText('Unknown'))
+  assert.equal(within(sidebar).queryByText('Checking…'), null)
+  const searchRail = document.querySelector('.search-rail-status')
+  assert.ok(searchRail?.textContent?.includes('Connection status unavailable'))
+  assert.ok(searchRail?.textContent?.includes('Prowlarr unknown'))
+})
+
+it('shows last-known status without a positive summary when health is stale', async () => {
+  window.history.replaceState(null, '', '/#settings')
+  const configured = structuredClone(defaults)
+  configured.integrations.prowlarr = { url: 'http://prowlarr.test', apiKey: 'key', tvClientId: null, movieClientId: null }
+  configured.ai = { ...configured.ai, apiKey: 'key', model: 'model', baseUrl: 'http://model.test' }
+  globalThis.fetch = async input => {
+    const url = String(input)
+    if (url === '/api/settings') return Response.json({ ...env, settings: configured, status: { ready: true, missing: [], monitoringEnabled: false, cycleRunning: false } })
+    if (url === '/api/v2/health') return Response.json({ services: { prowlarr: { state: 'ok', message: 'Connected', checkedAt: '2026-12-21T12:00:00Z', stale: true } }, researchMcp: [] })
+    if (url === '/api/research-mcp') return Response.json({ servers: [] })
+    if (url === '/api/v2/download-clients') return Response.json({ items: [] })
+    return Response.json({ items: [] })
+  }
+  render(<App />)
+  const sidebar = await screen.findByRole('complementary', { name: 'Instance information' })
+  assert.ok(await within(sidebar).findByText('Connection status paused'))
+  assert.ok(within(sidebar).getByText(/checks are paused during search work or a provider cooldown/))
+  assert.ok(within(sidebar).getByText('Connected (last known)'))
+  assert.equal(within(sidebar).queryByText('Connected'), null)
+  const searchRail = document.querySelector('.search-rail-status')
+  assert.ok(searchRail?.textContent?.includes('Connection status paused'))
+  assert.ok(searchRail?.textContent?.includes('checks are paused during search work or a provider cooldown'))
+  assert.ok(searchRail?.textContent?.includes('Prowlarr connected (last known)'))
+  assert.ok(!searchRail?.textContent?.includes('Ready to search'))
+})
+
+it('invalidates health on connection save and ignores stale in-flight poll results', async () => {
+  window.history.replaceState(null, '', '/#settings')
+  const configured = structuredClone(defaults)
+  configured.integrations.prowlarr = { url: 'http://old.test', apiKey: 'key', tvClientId: null, movieClientId: null }
+  configured.ai = { ...configured.ai, apiKey: 'key', model: 'model', baseUrl: 'http://model.test' }
+  const ready = { ready: true, missing: [], monitoringEnabled: false, cycleRunning: false }
+  let healthCalls = 0, releaseOld!: () => void
+  globalThis.fetch = async (input, init) => {
+    const url = String(input)
+    if (url === '/api/settings' && init?.method === 'PUT') return Response.json({ ...env, settings: JSON.parse(String(init.body)), status: ready })
+    if (url === '/api/settings') return Response.json({ ...env, settings: configured, status: ready })
+    if (url === '/api/v2/health') {
+      healthCalls++
+      if (healthCalls === 1) return new Promise<Response>(resolve => {
+        releaseOld = () => resolve(Response.json({ services: { prowlarr: { state: 'ok', message: 'Connected', checkedAt: '2026-12-21T12:00:00Z' } }, researchMcp: [] }))
+      })
+      return Response.json({ services: { prowlarr: { state: 'error', message: 'Unreachable', checkedAt: '2026-12-21T12:01:00Z' } }, researchMcp: [] })
+    }
+    if (url === '/api/research-mcp') return Response.json({ servers: [] })
+    if (url === '/api/v2/download-clients') return Response.json({ items: [] })
+    return Response.json({ items: [] })
+  }
+  render(<App />)
+  await waitFor(() => assert.equal(healthCalls, 1))
+  const sidebar = await screen.findByRole('complementary', { name: 'Instance information' })
+  fireEvent.change(await screen.findByLabelText('Prowlarr URL'), { target: { value: 'http://new.test' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+  await waitFor(() => assert.equal(healthCalls, 2))
+  assert.ok(await within(sidebar).findByText('Unreachable'))
+  releaseOld()
+  await new Promise(resolve => setTimeout(resolve, 40))
+  assert.ok(within(sidebar).getByText('Unreachable'))
+  assert.equal(within(sidebar).queryByText(/Connected/), null)
+  assert.ok(!document.querySelector('.search-rail-status')?.textContent?.includes('Ready to search'))
+})
+
+it('labels retained health as last known after a failed poll', async () => {
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls++
+    if (calls === 1) return Response.json({ services: { prowlarr: { state: 'ok', message: 'Connected', checkedAt: null } }, researchMcp: [] })
+    return new Response('', { status: 503 })
+  }
+  function Probe() {
+    const { health, failed } = useHealth(true, 20)
+    return <span>{failed ? shortHealthLabel(health?.services?.prowlarr ?? { state: 'unknown', message: 'Checking…', checkedAt: null }, true) : health?.services?.prowlarr ? shortHealthLabel(health.services.prowlarr) : 'checking'}</span>
+  }
+  render(<Probe/>)
+  assert.ok(await screen.findByText('Connected'))
+  assert.ok(await screen.findByText('Connected (last known)', {}, { timeout: 1000 }))
+})
+
+it('refreshes health after saving changed integration settings', async () => {
+  window.history.replaceState(null, '', '/#settings')
+  const configured = structuredClone(defaults)
+  configured.integrations.prowlarr = { url: 'http://old.test', apiKey: 'key', tvClientId: null, movieClientId: null }
+  let healthCalls = 0
+  globalThis.fetch = async (input, init) => {
+    const url = String(input)
+    if (url === '/api/settings' && init?.method === 'PUT') return Response.json({ ...env, settings: JSON.parse(String(init.body)) })
+    if (url === '/api/settings') return Response.json({ ...env, settings: configured })
+    if (url === '/api/v2/health') { healthCalls++; return Response.json({ services: { prowlarr: { state: 'ok', message: 'Connected', checkedAt: '2026-12-21T12:00:00Z' } }, researchMcp: [] }) }
+    if (url === '/api/research-mcp') return Response.json({ servers: [] })
+    if (url === '/api/v2/download-clients') return Response.json({ items: [] })
+    return Response.json({ items: [] })
+  }
+  render(<App />)
+  await waitFor(() => assert.equal(healthCalls, 1))
+  fireEvent.change(await screen.findByLabelText('Prowlarr URL'), { target: { value: 'http://new.test' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+  await waitFor(() => assert.equal(healthCalls, 2))
+})
+
+it('uses the shared health read on Automation provider cards without claiming live observations', async () => {
+  const { AutomationPage } = await import('./Activity')
+  globalThis.fetch = async input => String(input) === '/api/v2/automation'
+    ? Response.json({ enabled: false, dryRun: true, running: false, airingOffsets: [],
+      providers: [
+        { provider: 'sonarr', known: true, observedAt: '2026-12-20T00:00:00Z', unidentifiedQueueRows: 0 },
+        { provider: 'radarr', known: false, error: 'not-configured', unidentifiedQueueRows: 0 },
+      ], items: [] })
+    : Response.json({ items: [] })
+  render(<AutomationPage settings={defaults} health={{ services: {
+    prowlarr: { state: 'ok', checkedAt: null },
+    sonarr: { state: 'ok', message: 'Connected', checkedAt: '2026-12-21T12:00:00Z' },
+    radarr: { state: 'unconfigured', message: 'Not configured', checkedAt: null },
+  }, researchMcp: [] }}/>)
+  assert.ok(await screen.findByText(/Connected/))
+  assert.ok(screen.getByText(/Not configured/))
+  assert.ok(screen.getAllByText(/Saved observation/).length >= 1)
+  assert.equal(screen.queryByText('Observed'), null)
 })
 
 it('places automation defaults and client choices in Automation and saves download permission only on explicit save', async () => {

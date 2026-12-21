@@ -51,6 +51,11 @@ export class ProwlarrClient {
     return indexerListSchema.parse(await this.http.getJson('/api/v1/indexer', undefined, options));
   }
 
+  /** Lightweight connectivity probe; response body is intentionally ignored. */
+  async getSystemStatus(options?: HttpRequestOptions): Promise<void> {
+    await this.http.getJson('/api/v1/system/status', undefined, options);
+  }
+
   /** Download-client entries resolved by name to route grabs (D6). */
   async getDownloadClients(): Promise<DownloadClient[]> {
     return downloadClientListSchema.parse(

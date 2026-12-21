@@ -1401,6 +1401,8 @@ it('places automation defaults and client choices in Automation and saves downlo
   assert.ok(screen.getByRole('textbox', { name: 'Automation media preferences' }))
   const tvClient = screen.getByRole('combobox', { name: /TV download client/ })
   assert.ok(tvClient.textContent?.includes('Saved client #99'))
+  await waitFor(() => assert.equal((tvClient as HTMLSelectElement).disabled, false))
+  assert.match(tvClient.textContent ?? '', /qBittorrent/)
   fireEvent.change(tvClient, { target: { value: '12' } })
   fireEvent.click(permission)
   assert.equal(saved.length, 0)

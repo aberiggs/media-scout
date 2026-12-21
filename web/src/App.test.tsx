@@ -1246,6 +1246,54 @@ it('places automation defaults and client choices in Automation and saves downlo
   assert.equal(saved.at(-1)?.integrations.prowlarr.tvClientId, 12)
 })
 
+it('drops draft client IDs when the Prowlarr connection changes and requires a fresh selection on the new instance', async () => {
+  window.history.replaceState(null, '', '/#settings')
+  const instanceA = structuredClone(defaults)
+  instanceA.integrations.prowlarr = { url: 'http://a.test', apiKey: 'key-a', tvClientId: 7, movieClientId: 7 }
+  let server = structuredClone(instanceA)
+  let clientsInstance = 'a'
+  const saved: any[] = []
+  globalThis.fetch = async (input, init) => {
+    const url = String(input)
+    if (url === '/api/settings' && init?.method === 'PUT') {
+      const next = JSON.parse(String(init.body))
+      if (next.integrations.prowlarr.url !== server.integrations.prowlarr.url || next.integrations.prowlarr.apiKey !== server.integrations.prowlarr.apiKey) {
+        next.integrations.prowlarr.tvClientId = null
+        next.integrations.prowlarr.movieClientId = null
+      }
+      server = structuredClone(next); saved.push(structuredClone(next))
+      return Response.json({ settings: server, status: env.status })
+    }
+    if (url === '/api/settings') return Response.json({ ...env, settings: server })
+    if (url === '/api/v2/download-clients') return Response.json({ items: [{ id: 7, name: clientsInstance === 'a' ? 'A client' : 'B client', protocol: 'torrent' }] })
+    return Response.json({ items: [] })
+  }
+  render(<App />)
+  const urlInput = await screen.findByLabelText('Prowlarr URL') as HTMLInputElement
+  const tvClient = await screen.findByRole('combobox', { name: /TV download client/ }) as HTMLSelectElement
+  await waitFor(() => assert.equal(tvClient.value, '7'))
+  assert.match(tvClient.textContent ?? '', /A client/)
+  fireEvent.change(urlInput, { target: { value: 'http://b.test' } })
+  fireEvent.change(screen.getByLabelText('Prowlarr API key'), { target: { value: 'key-b' } })
+  assert.equal(tvClient.value, '', 'editing the Prowlarr connection drops the old client selection')
+  assert.equal(tvClient.disabled, true)
+  // Another tab has already saved instance B, so the server would not run its source-change reset again.
+  clientsInstance = 'b'
+  server = { ...structuredClone(instanceA), integrations: { ...instanceA.integrations, prowlarr: { url: 'http://b.test', apiKey: 'key-b', tvClientId: null, movieClientId: null } } }
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+  await waitFor(() => assert.equal(saved.length, 1))
+  assert.equal(saved[0].integrations.prowlarr.tvClientId, null)
+  assert.equal(saved[0].integrations.prowlarr.movieClientId, null)
+  const nextTvClient = await screen.findByRole('combobox', { name: /TV download client/ }) as HTMLSelectElement
+  await waitFor(() => assert.match(nextTvClient.textContent ?? '', /B client/))
+  assert.equal(nextTvClient.value, '', 'instance B requires a fresh selection even when it reuses ID 7')
+  fireEvent.change(nextTvClient, { target: { value: '7' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
+  await waitFor(() => assert.equal(saved.length, 2))
+  assert.equal(saved[1].integrations.prowlarr.tvClientId, 7)
+  assert.equal(saved[1].integrations.prowlarr.movieClientId, null)
+})
+
 it('shows gated automation state and links to recent automation receipts without enabling execution controls', async () => {
   window.history.replaceState(null, '', '/#automation')
   let activityUrl = ''

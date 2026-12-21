@@ -726,7 +726,7 @@ export class SearchRuntime {
     const underPressure = this.jobs.size > 0 || this.pollJob !== undefined
       || ['prowlarr', 'model', service].some(provider => (this.store.getProviderDeadline(provider) ?? 0) > now);
     if (underPressure) {
-      if (cached && cached.fingerprint === fingerprint) return Promise.resolve(cached.health);
+      if (cached && cached.fingerprint === fingerprint) return Promise.resolve({ ...cached.health, stale: true });
       return Promise.resolve({ state: 'unknown', message: 'Paused while search work or a provider cooldown is active', checkedAt: null });
     }
     const key = `${service}:${fingerprint}`;

@@ -1370,6 +1370,30 @@ it('shows unavailable connection status when health requests fail without a prio
   assert.ok(searchRail?.textContent?.includes('Prowlarr unknown'))
 })
 
+it('shows last-known status without a positive summary when health is stale', async () => {
+  window.history.replaceState(null, '', '/#settings')
+  const configured = structuredClone(defaults)
+  configured.integrations.prowlarr = { url: 'http://prowlarr.test', apiKey: 'key', tvClientId: null, movieClientId: null }
+  configured.ai = { ...configured.ai, apiKey: 'key', model: 'model', baseUrl: 'http://model.test' }
+  globalThis.fetch = async input => {
+    const url = String(input)
+    if (url === '/api/settings') return Response.json({ ...env, settings: configured, status: { ready: true, missing: [], monitoringEnabled: false, cycleRunning: false } })
+    if (url === '/api/v2/health') return Response.json({ services: { prowlarr: { state: 'ok', message: 'Connected', checkedAt: '2026-12-21T12:00:00Z', stale: true } }, researchMcp: [] })
+    if (url === '/api/research-mcp') return Response.json({ servers: [] })
+    if (url === '/api/v2/download-clients') return Response.json({ items: [] })
+    return Response.json({ items: [] })
+  }
+  render(<App />)
+  const sidebar = await screen.findByRole('complementary', { name: 'Instance information' })
+  assert.ok(await within(sidebar).findByText('Connection status stale'))
+  assert.ok(within(sidebar).getByText('Connected (last known)'))
+  assert.equal(within(sidebar).queryByText('Connected'), null)
+  const searchRail = document.querySelector('.search-rail-status')
+  assert.ok(searchRail?.textContent?.includes('Connection status stale'))
+  assert.ok(searchRail?.textContent?.includes('Prowlarr connected (last known)'))
+  assert.ok(!searchRail?.textContent?.includes('Ready to search'))
+})
+
 it('invalidates health on connection save and ignores stale in-flight poll results', async () => {
   window.history.replaceState(null, '', '/#settings')
   const configured = structuredClone(defaults)

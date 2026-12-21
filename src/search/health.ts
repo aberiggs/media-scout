@@ -5,6 +5,7 @@ export interface ServiceHealth {
   state: HealthState;
   message?: string;
   checkedAt: string | null;
+  stale?: boolean;
 }
 export interface ResearchHealth extends ServiceHealth {
   id: string;

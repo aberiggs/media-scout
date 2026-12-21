@@ -100,7 +100,7 @@ describe('integration health', () => {
     runtime.store.setProviderDeadline('prowlarr', now + 60_000);
     const paused = await app.inject('/api/v2/health');
     expect(calls).toEqual({ prowlarr: 2, sonarr: 2, radarr: 0 });
-    expect(paused.json().services.prowlarr.state).toBe('ok');
+    expect(paused.json().services.prowlarr).toMatchObject({ state: 'ok', stale: true });
   });
 
   it('returns unknown instead of probing when no cached health exists during a cooldown', async () => {

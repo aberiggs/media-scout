@@ -251,7 +251,8 @@ States are `ok`, `error`, `unknown`, and `unconfigured`. Prowlarr uses
 3-second timeout. Probe bodies are ignored, and responses never include
 credentials, URLs, or raw upstream bodies. Results are cached per saved source
 for 15 seconds. Probes are skipped while search work, an Arr poll, or a provider
-cooldown is active; the cached last-known state or `unknown` is returned instead.
+cooldown is active; the cached last-known state (marked `stale: true`) or
+`unknown` is returned instead.
 Reading Activity or Automation never probes. Health probes never change search
 state, queues, or provider deadlines.
 

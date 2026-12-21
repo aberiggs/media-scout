@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 export type HealthState = 'ok' | 'error' | 'unknown' | 'unconfigured'
-export interface ServiceHealth { state: HealthState; message?: string; checkedAt?: string | null }
+export interface ServiceHealth { state: HealthState; message?: string; checkedAt?: string | null; stale?: boolean }
 export interface ResearchHealth extends ServiceHealth { id: string }
 export interface HealthResponse {
   services?: Partial<Record<'prowlarr' | 'sonarr' | 'radarr', ServiceHealth>>
@@ -14,16 +14,18 @@ export function serviceHealth(health: HealthResponse | null | undefined, service
   return health?.services?.[service] ?? checking
 }
 export function healthLabel(health: ServiceHealth): string {
-  if (health.state === 'ok') return 'Connected'
-  if (health.state === 'error') return health.message || 'Unreachable'
-  if (health.state === 'unconfigured') return health.message || 'Not configured'
-  return health.message || 'Unknown'
+  const label = health.state === 'ok' ? 'Connected'
+    : health.state === 'error' ? health.message || 'Unreachable'
+    : health.state === 'unconfigured' ? health.message || 'Not configured'
+    : health.message || 'Unknown'
+  return health.stale ? `${label} (last known)` : label
 }
 export function shortHealthLabel(health: ServiceHealth, stale = false): string {
-  if (health.state === 'ok') return stale ? 'Connected (last known)' : 'Connected'
-  if (health.state === 'error') return stale ? 'Unreachable (last known)' : 'Unreachable'
+  const retained = stale || Boolean(health.stale)
+  if (health.state === 'ok') return retained ? 'Connected (last known)' : 'Connected'
+  if (health.state === 'error') return retained ? 'Unreachable (last known)' : 'Unreachable'
   if (health.state === 'unconfigured') return 'Not configured'
-  return stale ? 'Unknown (last known)' : health.message === 'Checking…' ? 'Checking…' : 'Unknown'
+  return retained ? 'Unknown (last known)' : health.message === 'Checking…' ? 'Checking…' : 'Unknown'
 }
 export function formatHealthTime(checkedAt?: string | null): string {
   if (!checkedAt || !Number.isFinite(Date.parse(checkedAt))) return ''

@@ -94,10 +94,11 @@ export default function App() {
   const prowlarrRow = statusRow(prowlarrConfigured, health?.services?.prowlarr, healthFailed)
   const sonarrRow = statusRow(sonarrConfigured, health?.services?.sonarr, healthFailed)
   const radarrRow = statusRow(radarrConfigured, health?.services?.radarr, healthFailed)
-  const requiredConnected = Boolean(status?.ready) && !healthFailed && prowlarrRow.tone === 'ok'
+  const prowlarrStale = healthFailed || Boolean(health?.services?.prowlarr?.stale)
+  const requiredConnected = Boolean(status?.ready) && !prowlarrStale && prowlarrRow.tone === 'ok'
   const connectionHeading = !status?.ready
     ? { title: 'Setup needed', copy: 'Add the required services to get started.' }
-    : healthFailed ? (health
+    : prowlarrStale ? (health
       ? { title: 'Connection status stale', copy: 'Showing the last known Prowlarr status; health check failed.' }
       : { title: 'Connection status unavailable', copy: 'Health check failed; search still uses saved settings.' })
     : prowlarrRow.tone === 'ok' ? { title: 'Connected', copy: 'Search uses your saved Prowlarr and model settings.' }
@@ -201,9 +202,10 @@ function statusRow(configured: boolean, health: ServiceHealth | undefined, faile
   if (!configured) return { status: 'Not configured', tone: 'idle' }
   if (!health) return failed ? { status: 'Unknown', tone: 'idle' } : { status: 'Checking…', tone: 'idle' }
   if (health.state === 'unconfigured') return { status: 'Not configured', tone: 'idle' }
+  const stale = failed || Boolean(health.stale)
   return {
-    status: shortHealthLabel(health, failed),
-    tone: health.state === 'ok' ? (failed ? 'idle' : 'ok') : health.state === 'error' ? 'error' : 'idle',
+    status: shortHealthLabel(health, stale),
+    tone: health.state === 'ok' ? (stale ? 'idle' : 'ok') : health.state === 'error' ? 'error' : 'idle',
   }
 }
 function Group({ title, fields, update, health }: { title: string; fields: Array<[string, string, string]>; update(key: string, value: string): void; health?: ServiceHealth }) { const Icon = title === 'Prowlarr' ? Waves : title === 'Sonarr' ? Tv : title === 'Radarr' ? Film : Bot; const saved = fields.every(([, value]) => value.trim()); return <div className="service-block"><div className="service-heading"><span className={`service-symbol ${title.toLowerCase()}-symbol`}><Icon size={17}/></span><div><h3>{title}</h3><p>{title === 'Prowlarr' ? 'Indexer manager and download routes' : title === 'Sonarr' ? 'Optional TV library' : title === 'Radarr' ? 'Optional movie library' : 'Ranking and search decisions'}</p></div>{health ? <HealthBadge health={health} className="service-health"/> : <span className={`service-badge ${saved ? 'configured' : ''}`}><span/>{saved ? 'Set' : 'Needs setup'}</span>}</div><div className="field-grid">{fields.map(([label, value, key]) => <Field key={key} label={label} value={value} onChange={value => update(key, value)}/>)}</div></div> }

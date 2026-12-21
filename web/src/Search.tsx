@@ -283,10 +283,11 @@ export function SearchPage({ settings, searchId, searchRevision, active = true, 
   const searchReady = Boolean(settings.integrations.prowlarr.url.trim() && settings.integrations.prowlarr.apiKey.trim() && settings.ai.apiKey.trim() && settings.ai.model.trim() && settings.ai.baseUrl.trim())
   const prowlarrSaved = Boolean(settings.integrations.prowlarr.url.trim() && settings.integrations.prowlarr.apiKey.trim())
   const modelSaved = Boolean(settings.ai.apiKey.trim() && settings.ai.model.trim() && settings.ai.baseUrl.trim())
-  const prowlarrStatus = !prowlarrSaved ? 'Not configured' : health ? shortHealthLabel(health, healthFailed) : healthFailed ? 'Unknown' : 'Checking…'
-  const prowlarrOk = Boolean(prowlarrSaved && health?.state === 'ok' && !healthFailed)
+  const healthStale = healthFailed || Boolean(health?.stale)
+  const prowlarrStatus = !prowlarrSaved ? 'Not configured' : health ? shortHealthLabel(health, healthStale) : healthFailed ? 'Unknown' : 'Checking…'
+  const prowlarrOk = Boolean(prowlarrSaved && health?.state === 'ok' && !healthStale)
   const searchHeading = !searchReady ? { title: 'Setup needed', copy: 'Add a Prowlarr URL, API key, and model API key in Settings.' }
-    : healthFailed ? (health
+    : healthStale ? (health
       ? { title: 'Connection status stale', copy: 'Showing the last known Prowlarr status; health check failed.' }
       : { title: 'Connection status unavailable', copy: 'Health check failed; search still uses saved settings.' })
     : health?.state === 'ok' ? { title: 'Ready to search', copy: 'Search uses your saved Prowlarr and model settings.' }

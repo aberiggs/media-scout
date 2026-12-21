@@ -12,7 +12,7 @@ import { acquisitionRequestSchema, idempotencyKeySchema, searchRequestSchema, ac
 import { missingSettings, type Settings } from './settings';
 import { createProwlarrMcpServer } from './search/prowlarr-mcp';
 import { LEGACY_DATABASE_ERROR } from './search/store';
-import { deleteResearchServer, listResearchServers, saveResearchServer } from './search/research-mcp';
+import { checkResearchServer, deleteResearchServer, listResearchServers, saveResearchServer } from './search/research-mcp';
 
 declare module 'fastify' { interface FastifyInstance { refreshScheduler?: () => void } }
 const identifier = z.string().trim().min(1).max(200);
@@ -89,6 +89,16 @@ export async function buildApp(stack: Stack, options: { webRoot?: string } = {})
   app.get('/api/v2/status', async () => {
     const missing = runtime.missingSettings();
     return { ready: missing.length === 0, missing, ...runtime.automationStatus() };
+  });
+  app.get('/api/v2/health', async () => runtime.health());
+  app.post('/api/v2/health/research/:id', async (request, reply) => {
+    try { return await checkResearchServer(runtime.store, identifier.parse((request.params as {id:string}).id)); }
+    catch (error) {
+      if (error instanceof z.ZodError) return reply.code(400).send({ code: 'invalid-request', error: 'The research server identifier is invalid.' });
+      if (error instanceof Error && error.message === 'not-found') return reply.code(404).send({ code: 'not-found', error: 'Research MCP server not found.' });
+      if (error instanceof Error && error.message === 'research-settings-changed') return reply.code(409).send({ code: 'research-settings-changed', error: 'The saved connection changed while it was checking. Review current settings and check again.' });
+      throw error;
+    }
   });
   app.get('/api/settings', async () => envelope());
   app.get('/api/research-mcp', async () => ({ servers: listResearchServers(runtime.store) }));

@@ -12,7 +12,8 @@ import type { FinalizationLedger, ReleaseSet } from './agent-contracts';
 import { AgentBudgetExhaustedError, ProwlarrConnectionError, runAgentSearch } from './agent';
 import { RESEARCH_INSTRUCTIONS } from './prompt';
 import { openSearchStore, type SearchStore, type SearchRecord } from './store';
-import { enabledResearchServerConfigs } from './research-mcp';
+import { enabledResearchServerConfigs, listResearchHealth } from './research-mcp';
+import { HEALTH_CACHE_TTL_MS, HEALTH_PROBE_TIMEOUT_MS, safeHealthError, type HealthState, type IntegrationHealth, type ServiceHealth } from './health';
 import { PROWLARR_INDEXERS_TIMEOUT_MS, PROWLARR_SEARCH_TIMEOUT_MS, prowlarrCandidateSnapshotSchema, type ProwlarrSearchInput } from './prowlarr-tools';
 import { defaultSettings, migrateSettings, missingSettings, retryBackoffMinutes, settingsSchema, type Settings } from './settings';
 import { retryDeadline } from './retry';
@@ -22,9 +23,9 @@ import type { Release } from '../types/prowlarr';
 import { ApiError } from '../http';
 
 export interface RuntimeClients {
-  prowlarr?: Pick<ProwlarrClient, 'getIndexers' | 'getIndexerStatuses' | 'search'> & Partial<Pick<ProwlarrClient, 'getDownloadClients' | 'grab'>>;
-  sonarr?: Pick<SonarrClient, 'getSeries' | 'getEpisodes' | 'getQueue'> & Partial<Pick<SonarrClient, 'getQualityProfiles'>>;
-  radarr?: Pick<RadarrClient, 'getMovies' | 'getQueue'> & Partial<Pick<RadarrClient, 'getQualityProfiles'>>;
+  prowlarr?: Pick<ProwlarrClient, 'getIndexers' | 'getIndexerStatuses' | 'search'> & Partial<Pick<ProwlarrClient, 'getDownloadClients' | 'grab' | 'getSystemStatus'>>;
+  sonarr?: Pick<SonarrClient, 'getSeries' | 'getEpisodes' | 'getQueue'> & Partial<Pick<SonarrClient, 'getQualityProfiles' | 'getSystemStatus'>>;
+  radarr?: Pick<RadarrClient, 'getMovies' | 'getQueue'> & Partial<Pick<RadarrClient, 'getQualityProfiles' | 'getSystemStatus'>>;
 }
 export interface SearchRuntimeOptions {
   store?: SearchStore;
@@ -254,6 +255,9 @@ export class SearchRuntime {
   private readonly labelPreemptedSearches = new Set<string>();
   private labelCursor: { createdAt: number; id: string } | null = null;
   private readonly retryWindowMs: number;
+  private readonly healthCache = new Map<'prowlarr' | 'sonarr' | 'radarr', { fingerprint: string; health: ServiceHealth; expiresAt: number }>();
+  private readonly healthProbes = new Map<string, Promise<ServiceHealth>>();
+  private readonly healthOperations = new Set<Promise<unknown>>();
   private labelBackfill: Promise<{ labeled: number; remaining: number; busy: boolean }> | null = null;
 
   constructor(private readonly options: SearchRuntimeOptions) {
@@ -700,6 +704,53 @@ export class SearchRuntime {
       total++;
     }
     return { items, total, unlabeled: this.store.countSearchesMissingTitle(), retention: { days: 30, maxEntries: 10000 } };
+  }
+
+  /** Cached, bounded connection checks. Never changes search, queue, or provider state. */
+  health(): Promise<IntegrationHealth> {
+    const researchMcp = listResearchHealth(this.store);
+    const settings = this.getSettings(), now = this.clock();
+    const operation = Promise.all((['prowlarr', 'sonarr', 'radarr'] as const).map(async service => [service, await this.serviceHealth(service, settings, now)] as const))
+      .then(entries => ({ services: Object.fromEntries(entries) as IntegrationHealth['services'], researchMcp }));
+    this.healthOperations.add(operation);
+    void operation.finally(() => { this.healthOperations.delete(operation); });
+    return operation;
+  }
+
+  private serviceHealth(service: 'prowlarr' | 'sonarr' | 'radarr', settings: Settings, now: number): Promise<ServiceHealth> {
+    const config = settings.integrations[service];
+    if (!config.url.trim() || !config.apiKey.trim()) return Promise.resolve({ state: 'unconfigured', message: 'Not configured', checkedAt: null });
+    const fingerprint = sourceFingerprint(service, settings)!;
+    const cached = this.healthCache.get(service);
+    if (cached && cached.fingerprint === fingerprint && cached.expiresAt > now) return Promise.resolve(cached.health);
+    const underPressure = this.jobs.size > 0 || this.pollJob !== undefined
+      || ['prowlarr', 'model', service].some(provider => (this.store.getProviderDeadline(provider) ?? 0) > now);
+    if (underPressure) {
+      if (cached && cached.fingerprint === fingerprint) return Promise.resolve(cached.health);
+      return Promise.resolve({ state: 'unknown', message: 'Paused while search work or a provider cooldown is active', checkedAt: null });
+    }
+    const key = `${service}:${fingerprint}`;
+    const pending = this.healthProbes.get(key);
+    if (pending) return pending;
+    const operation = (async (): Promise<ServiceHealth> => {
+      const clients = this.clients(settings);
+      const client = service === 'prowlarr' ? clients.prowlarr : service === 'sonarr' ? clients.sonarr : clients.radarr;
+      const probe = client?.getSystemStatus;
+      let result: { state: HealthState; message: string };
+      if (!probe) result = { state: 'unknown', message: 'Health check unavailable' };
+      else {
+        try { await probe.call(client, { timeoutMs: HEALTH_PROBE_TIMEOUT_MS }); result = { state: 'ok', message: 'Connected' }; }
+        catch (error) { result = { state: 'error', message: safeHealthError(error) }; }
+      }
+      const completedAt = this.clock();
+      const health: ServiceHealth = { ...result, checkedAt: new Date(completedAt).toISOString() };
+      if (!this.closed && sourceFingerprint(service, this.getSettings()) === fingerprint)
+        this.healthCache.set(service, { fingerprint, health, expiresAt: completedAt + HEALTH_CACHE_TTL_MS });
+      return health;
+    })();
+    this.healthProbes.set(key, operation);
+    void operation.finally(() => { if (this.healthProbes.get(key) === operation) this.healthProbes.delete(key); });
+    return operation;
   }
 
   async downloadClients(): Promise<Array<{id:number;name:string;protocol:string;defaultCategory:string|null;categoryMap:Array<{clientCategory:string|null;categories:number[]|null}>}>> {
@@ -1250,7 +1301,7 @@ export class SearchRuntime {
   }
 
   async drain(): Promise<void> {
-    while (this.jobs.size || this.pollJob || this.mcpOperations.size || this.mcpSessionCloseJobs.size || this.executionOperations.size || this.labelQueue.size || this.labelRunner || this.labelBackfill) {
+    while (this.jobs.size || this.pollJob || this.mcpOperations.size || this.mcpSessionCloseJobs.size || this.executionOperations.size || this.labelQueue.size || this.labelRunner || this.labelBackfill || this.healthOperations.size) {
       this.runLabelQueue();
       await Promise.allSettled([
         ...this.jobs.values(),
@@ -1260,8 +1311,9 @@ export class SearchRuntime {
         ...this.executionOperations,
         ...(this.labelRunner ? [this.labelRunner] : []),
         ...(this.labelBackfill ? [this.labelBackfill.then(() => undefined)] : []),
+        ...this.healthOperations,
       ]);
-      if (this.jobs.size || this.pollJob || this.mcpOperations.size || this.mcpSessionCloseJobs.size || this.executionOperations.size || this.labelQueue.size || this.labelRunner || this.labelBackfill) await new Promise(resolve => setTimeout(resolve, 25));
+      if (this.jobs.size || this.pollJob || this.mcpOperations.size || this.mcpSessionCloseJobs.size || this.executionOperations.size || this.labelQueue.size || this.labelRunner || this.labelBackfill || this.healthOperations.size) await new Promise(resolve => setTimeout(resolve, 25));
     }
   }
   async close(): Promise<void> {

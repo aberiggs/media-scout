@@ -4,14 +4,19 @@ import { defaults, mergeSettings, type Settings, type SettingsEnvelope } from '.
 import { SearchPage } from './Search'
 import { ActivityPage, AutomationPage } from './Activity'
 import { ResearchMcpSettings } from './ResearchMcpSettings'
+import { HealthBadge, serviceHealth, useHealth, type ServiceHealth } from './Health'
 
 type Page = 'search' | 'activity' | 'automation' | 'settings'
 function pageFromHash(): Page { const value = location.hash.slice(1); return ['activity', 'automation', 'settings'].includes(value) ? value as Page : 'search' }
 const differentProwlarrSource = (a: Settings, b: Settings) =>
   a.integrations.prowlarr.url !== b.integrations.prowlarr.url || a.integrations.prowlarr.apiKey !== b.integrations.prowlarr.apiKey
+const differentIntegrationConnection = (a: Settings, b: Settings) =>
+  (['prowlarr', 'sonarr', 'radarr'] as const).some(service =>
+    a.integrations[service].url !== b.integrations[service].url || a.integrations[service].apiKey !== b.integrations[service].apiKey)
 
 export default function App() {
   const [page, setPage] = useState<Page>(pageFromHash), [selectedSearch, setSelectedSearch] = useState<{ id?: string; revision: number }>({ revision: 0 })
+  const { health, refresh: refreshHealth } = useHealth(page !== 'activity')
   const selectionRevision = useRef(0)
   const [settings, setSettings] = useState<Settings>(defaults), [committed, setCommitted] = useState<Settings | null>(null), [status, setStatus] = useState<SettingsEnvelope['status'] | null>(null)
   const [loading, setLoading] = useState(true), [saving, setSaving] = useState(false), [message, setMessage] = useState(''), [messageIsError, setMessageIsError] = useState(false), [saved, setSaved] = useState('')
@@ -41,7 +46,9 @@ export default function App() {
     }
     const envelope = await response.json() as SettingsEnvelope
     const savedSettings = mergeSettings(envelope.settings)
+    const connectionChanged = Boolean(committed && differentIntegrationConnection(savedSettings, committed))
     if (committed && differentProwlarrSource(savedSettings, committed)) setClientListRevision(value => value + 1)
+    if (connectionChanged) void refreshHealth()
     setCommitted(savedSettings)
     setSettings(draft => preserveDraft ? { ...draft, monitoring: { ...draft.monitoring, enabled: draft.monitoring.enabled === committed?.monitoring.enabled ? savedSettings.monitoring.enabled : draft.monitoring.enabled } } : savedSettings)
     setStatus(envelope.status); setSaved(JSON.stringify(savedSettings))
@@ -76,22 +83,22 @@ export default function App() {
       <main className="page-wrap" id={page}>
         <UnsavedNotice dirty={Boolean(committed) && dirty}/>
         {committed && <div id="search-workspace" hidden={page !== 'search'} aria-hidden={page !== 'search'}>
-          <SearchPage settings={committed} searchId={selectedSearch.id} searchRevision={selectedSearch.revision} active={page === 'search'} onSearchStarted={searchStarted}/>
+          <SearchPage settings={committed} searchId={selectedSearch.id} searchRevision={selectedSearch.revision} active={page === 'search'} onSearchStarted={searchStarted} health={serviceHealth(health, 'prowlarr')}/>
         </div>}
         {page === 'search' && !committed && <SettingsUnavailable loading={loading} message={message} retry={() => void load()}/>}
         {page === 'activity' && <ActivityPage onOpenSearch={openSearch}/>}
-        {page === 'automation' && (committed ? <AutomationPage settings={committed} onOpenSearch={openSearch} onToggle={toggleAutomation}/> : <SettingsUnavailable loading={loading} message={message} retry={() => void load()}/>)}
+        {page === 'automation' && (committed ? <AutomationPage settings={committed} onOpenSearch={openSearch} onToggle={toggleAutomation} health={health ?? undefined}/> : <SettingsUnavailable loading={loading} message={message} retry={() => void load()}/>)}
         {page === 'settings' && <>
           <div className="page-heading"><div><h1>Settings<span className="heading-period">.</span></h1><p className="page-intro">Connect search services. Add Arr only if you want automation.</p></div></div>
            {message && <div className={`notice ${messageIsError ? 'notice-error' : 'notice-success'}`} role={messageIsError ? 'alert' : 'status'}>{messageIsError ? <CircleAlert size={17}/> : <CheckCircle2 size={17}/>}<span>{message}</span></div>}
           {loading ? <p role="status">Loading settings…</p> : <form id="settings-form" onSubmit={save}><div className="content-grid"><div className="settings-stack">
              <Section title="Search services" description="Connect the indexers and model Scout uses to find and compare releases." icon={<SearchIcon size={18}/>}>
-              <Group title="Prowlarr" fields={[["Prowlarr URL", settings.integrations.prowlarr.url, 'url'], ["Prowlarr API key", settings.integrations.prowlarr.apiKey, 'apiKey']]} update={(key, value) => setSettings(s => ({ ...s, integrations: { ...s.integrations, prowlarr: { ...s.integrations.prowlarr, [key]: value } } }))}/>
+              <Group title="Prowlarr" health={serviceHealth(health, 'prowlarr')} fields={[["Prowlarr URL", settings.integrations.prowlarr.url, 'url'], ["Prowlarr API key", settings.integrations.prowlarr.apiKey, 'apiKey']]} update={(key, value) => setSettings(s => ({ ...s, integrations: { ...s.integrations, prowlarr: { ...s.integrations.prowlarr, [key]: value } } }))}/>
               <Group title="AI model" fields={[["AI API key", settings.ai.apiKey, 'apiKey'], ["Model", settings.ai.model, 'model'], ["AI API base URL", settings.ai.baseUrl, 'baseUrl']]} update={(key, value) => setSettings(s => ({ ...s, ai: { ...s.ai, [key]: value } }))}/>
             </Section>
              <Section title="Optional library connections" description="Connect Sonarr or Radarr to search from your existing library." icon={<Film size={18}/>}>
-               <Group title="Sonarr" fields={[["Sonarr URL", settings.integrations.sonarr.url, 'url'], ["Sonarr API key", settings.integrations.sonarr.apiKey, 'apiKey']]} update={(key, value) => setSettings(s => ({ ...s, integrations: { ...s.integrations, sonarr: { ...s.integrations.sonarr, [key]: value } } }))}/>
-               <Group title="Radarr" fields={[["Radarr URL", settings.integrations.radarr.url, 'url'], ["Radarr API key", settings.integrations.radarr.apiKey, 'apiKey']]} update={(key, value) => setSettings(s => ({ ...s, integrations: { ...s.integrations, radarr: { ...s.integrations.radarr, [key]: value } } }))}/>
+               <Group title="Sonarr" health={serviceHealth(health, 'sonarr')} fields={[["Sonarr URL", settings.integrations.sonarr.url, 'url'], ["Sonarr API key", settings.integrations.sonarr.apiKey, 'apiKey']]} update={(key, value) => setSettings(s => ({ ...s, integrations: { ...s.integrations, sonarr: { ...s.integrations.sonarr, [key]: value } } }))}/>
+               <Group title="Radarr" health={serviceHealth(health, 'radarr')} fields={[["Radarr URL", settings.integrations.radarr.url, 'url'], ["Radarr API key", settings.integrations.radarr.apiKey, 'apiKey']]} update={(key, value) => setSettings(s => ({ ...s, integrations: { ...s.integrations, radarr: { ...s.integrations.radarr, [key]: value } } }))}/>
              </Section>
              <Section title="Search limits" description="Set bounds for how long Scout searches and how many service calls it makes." icon={<SlidersHorizontal size={18}/>}>
                 <div className="field-grid">{(['maxDecisions', 'maxSearches', 'deadlineMinutes', 'concurrentSearches'] as const).map(key => <label className="field number-field" key={key}>{key === 'maxDecisions' ? 'Model decisions' : key === 'maxSearches' ? 'Indexer searches' : key === 'deadlineMinutes' ? 'Time limit (minutes)' : 'Concurrent searches'}<input type="number" min="1" max={key === 'concurrentSearches' ? 10 : key === 'deadlineMinutes' ? 30 : 100} step="1" required value={Number.isNaN(settings.search[key]) ? '' : settings.search[key]} onChange={event => setSettings(s => ({ ...s, search: { ...s.search, [key]: numericValue(event.target.value) } }))}/><span className="field-hint">1–{key === 'concurrentSearches' ? 10 : key === 'deadlineMinutes' ? 30 : 100}</span></label>)}</div><p className="field-hint">All returned candidates remain visible to the model. These limits bound calls and time, not a top-N result list.</p>
@@ -112,7 +119,7 @@ export default function App() {
               <div className="rail-card setup-card"><div className="rail-overline">SAVED CONFIGURATION</div><div className="ready-visual"><div className={`ready-orbit ${status?.ready ? 'orbit-ready' : ''}`}><span>{status?.ready ? <CheckCircle2 size={20}/> : <CircleAlert size={20}/>}</span></div><div className="ready-copy"><strong>{status?.ready ? 'Required settings saved' : 'Setup needed'}</strong><span>{status?.ready ? 'Search uses these saved settings.' : 'Add the required services to get started.'}</span></div></div><div className="rail-rule"/><div className="check-list"><StatusRow label="Prowlarr" done={Boolean(committed?.integrations.prowlarr.url.trim() && committed.integrations.prowlarr.apiKey.trim())}/><StatusRow label="AI model" done={Boolean(committed?.ai.apiKey.trim() && committed.ai.model.trim() && committed.ai.baseUrl.trim())}/><StatusRow label="Sonarr" done={Boolean(committed?.integrations.sonarr.url.trim() && committed.integrations.sonarr.apiKey.trim())} optional/><StatusRow label="Radarr" done={Boolean(committed?.integrations.radarr.url.trim() && committed.integrations.radarr.apiKey.trim())} optional/></div></div>
              <div className="privacy-card"><div className="privacy-icon"><KeyRound size={16}/></div><div><strong>Keep this instance private</strong><p>API keys are stored here and visible to anyone with access. Only expose this app on a trusted network.</p></div></div>
             </aside></div></form>}
-          {!loading && <div className="research-settings"><ResearchMcpSettings/></div>}
+          {!loading && <div className="research-settings"><ResearchMcpSettings health={health?.researchMcp} onRefreshHealth={refreshHealth}/></div>}
         </>}
       </main>
     </div>
@@ -162,7 +169,7 @@ const settingsFieldLabels: Record<string, string> = {
   'search.maxDecisions': 'Model decisions', 'search.maxSearches': 'Indexer searches', 'search.deadlineMinutes': 'Time limit (minutes)', 'search.concurrentSearches': 'Concurrent searches',
 }
 const numericValue = (value: string): number => value.trim() === '' ? Number.NaN : Number(value)
-function Group({ title, fields, update }: { title: string; fields: Array<[string, string, string]>; update(key: string, value: string): void }) { const Icon = title === 'Prowlarr' ? Waves : title === 'Sonarr' ? Tv : title === 'Radarr' ? Film : Bot; return <div className="service-block"><div className="service-heading"><span className={`service-symbol ${title.toLowerCase()}-symbol`}><Icon size={17}/></span><div><h3>{title}</h3><p>{title === 'Prowlarr' ? 'Indexer manager and download routes' : title === 'Sonarr' ? 'Optional TV library' : title === 'Radarr' ? 'Optional movie library' : 'Ranking and search decisions'}</p></div><span className={`service-badge ${fields.every(([, value]) => value.trim()) ? 'configured' : ''}`}><span/>{fields.every(([, value]) => value.trim()) ? 'Configured' : 'Needs setup'}</span></div><div className="field-grid">{fields.map(([label, value, key]) => <Field key={key} label={label} value={value} onChange={value => update(key, value)}/>)}</div></div> }
+function Group({ title, fields, update, health }: { title: string; fields: Array<[string, string, string]>; update(key: string, value: string): void; health?: ServiceHealth }) { const Icon = title === 'Prowlarr' ? Waves : title === 'Sonarr' ? Tv : title === 'Radarr' ? Film : Bot; const saved = fields.every(([, value]) => value.trim()); return <div className="service-block"><div className="service-heading"><span className={`service-symbol ${title.toLowerCase()}-symbol`}><Icon size={17}/></span><div><h3>{title}</h3><p>{title === 'Prowlarr' ? 'Indexer manager and download routes' : title === 'Sonarr' ? 'Optional TV library' : title === 'Radarr' ? 'Optional movie library' : 'Ranking and search decisions'}</p></div>{health ? <HealthBadge health={health} className="service-health"/> : <span className={`service-badge ${saved ? 'configured' : ''}`}><span/>{saved ? 'Saved' : 'Needs setup'}</span>}</div><div className="field-grid">{fields.map(([label, value, key]) => <Field key={key} label={label} value={value} onChange={value => update(key, value)}/>)}</div></div> }
 function StatusRow({ label, done, optional = false }: { label: string; done: boolean; optional?: boolean }) { return <div className="check-row"><span className={`check-status ${done ? 'done' : ''}`}>{done ? <Check size={11}/> : <span/>}</span><span>{label}</span><span className={`check-label ${done ? 'complete' : ''}`}>{done ? 'Saved' : optional ? 'Optional' : 'Missing'}</span></div> }
 function Toggle({ label, description, checked, onChange }: { label: string; description: string; checked: boolean; onChange(value: boolean): void }) { return <div className="toggle-row"><div className="toggle-copy"><strong>{label}</strong><p>{description}</p></div><button className={`switch ${checked ? 'switch-on' : ''}`} role="switch" aria-label={label} aria-checked={checked} type="button" onClick={() => onChange(!checked)}><span/></button></div> }
 function DownloadClientField({ label, value, disabled, onChange }: { label: string; value: number | null; disabled: boolean; onChange(value: number | null): void }) {

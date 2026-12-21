@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { CircleAlert, Plus, Search, Trash2 } from 'lucide-react'
+import { HealthBadge, type ResearchHealth } from './Health'
 
 type Server = { id: string; name: string; url: string; enabled: boolean; credentialConfigured: boolean; toolNames: string[] }
 type Draft = { id?: string; name: string; url: string; enabled: boolean; mode: 'keep' | 'replace' | 'clear'; header: string; value: string }
@@ -11,12 +12,13 @@ async function check(response: Response) {
   throw new Error(body?.error ?? `Request failed (HTTP ${response.status}). Try again.`)
 }
 
-export function ResearchMcpSettings() {
+export function ResearchMcpSettings({ health = [], onRefreshHealth }: { health?: ResearchHealth[]; onRefreshHealth?: () => Promise<void> | void }) {
   const [servers, setServers] = useState<Server[]>([])
   const [draft, setDraft] = useState<Draft | null>(null)
   const [loading, setLoading] = useState(true)
   const [loadFailed, setLoadFailed] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [checking, setChecking] = useState<string | null>(null)
   const [notice, setNotice] = useState<{ text: string; error?: boolean } | null>(null)
   const urlInput = useRef<HTMLInputElement>(null)
   const addButton = useRef<HTMLButtonElement>(null)
@@ -64,6 +66,7 @@ export function ResearchMcpSettings() {
       await check(response)
       const next: Server = await response.json()
       setServers(items => draft.id ? items.map(item => item.id === next.id ? next : item) : [...items, next])
+      await onRefreshHealth?.()
       close()
       setNotice({ text: next.enabled ? `${next.name} is ready for research.` : `${next.name} is disabled.` })
     } catch (error) {
@@ -76,11 +79,25 @@ export function ResearchMcpSettings() {
     try {
       await check(await fetch(`/api/research-mcp/${server.id}`, { method: 'DELETE' }))
       setServers(items => items.filter(item => item.id !== server.id))
+      await onRefreshHealth?.()
       addButton.current?.focus()
       setNotice({ text: `${server.name} removed.` })
     } catch (error) {
       setNotice({ text: error instanceof Error ? error.message : 'Could not remove server.', error: true })
     } finally { setBusy(false) }
+  }
+  const checkServer = async (server: Server) => {
+    if (checking || busy) return
+    setChecking(server.id); setNotice(null)
+    try {
+      const response = await fetch(`/api/v2/health/research/${encodeURIComponent(server.id)}`, { method: 'POST' })
+      await check(response)
+      const result = await response.json() as ResearchHealth
+      await onRefreshHealth?.()
+      setNotice(result.state === 'ok' ? { text: `${server.name} is connected.` } : { text: `${server.name}: ${result.message ?? 'Connection failed'}`, error: true })
+    } catch (error) {
+      setNotice({ text: error instanceof Error ? error.message : 'Could not check server.', error: true })
+    } finally { setChecking(null) }
   }
   return <section className="settings-card research-section">
     <div className="section-heading"><div className="section-icon"><Search size={18}/></div><div className="section-title">
@@ -90,17 +107,23 @@ export function ResearchMcpSettings() {
       <p className="research-trust">Connecting lets the agent use this server’s tools and may share search or library context. Connect only servers you trust.</p>
       {loading ? <p role="status">Loading research services…</p> : loadFailed
         ? <button className="button button-secondary" type="button" onClick={() => void load()}>Retry loading</button> : <>
-        {servers.length > 0 && <ul className="research-list">{servers.map(server => <li key={server.id} className="research-item">
-          <div className="research-item-main">
-            <strong>{server.name}</strong><span>{!server.enabled ? 'Disabled' : server.toolNames.length
-              ? `Saved tools · ${server.toolNames.length} ${server.toolNames.length === 1 ? 'tool' : 'tools'}` : 'No tools available; Scout retries at the next search'}</span>
-            <code>{server.url}</code>{server.credentialConfigured && <span>Credential saved · value hidden</span>}
-          </div>
-          <div className="research-actions">
-            <button className="button button-secondary" type="button" disabled={editing || busy} onClick={() => { setNotice(null); setDraft({ ...blank, ...server }) }}>Edit</button>
-            <button className="button button-secondary" type="button" disabled={editing || busy} aria-label={`Remove ${server.name}`} onClick={() => void remove(server)}><Trash2 size={15}/></button>
-          </div>
-        </li>)}</ul>}
+        {servers.length > 0 && <ul className="research-list">{servers.map(server => {
+          const connection = health.find(item => item.id === server.id) ?? { state: 'unknown' as const, message: 'Checking…', checkedAt: null }
+          return <li key={server.id} className="research-item">
+            <div className="research-item-main">
+              <strong>{server.name}</strong>
+              <HealthBadge health={connection}/>
+              <span>{!server.enabled ? 'Disabled' : server.toolNames.length
+                ? `Saved tools · ${server.toolNames.length} ${server.toolNames.length === 1 ? 'tool' : 'tools'}` : 'No tools available; Scout retries at the next search'}</span>
+              <code>{server.url}</code>{server.credentialConfigured && <span>Credential saved · value hidden</span>}
+            </div>
+            <div className="research-actions">
+              {server.enabled && <button className="button button-secondary" type="button" disabled={editing || busy || Boolean(checking)} onClick={() => void checkServer(server)}>{checking === server.id ? 'Checking…' : 'Check now'}</button>}
+              <button className="button button-secondary" type="button" disabled={editing || busy} onClick={() => { setNotice(null); setDraft({ ...blank, ...server }) }}>Edit</button>
+              <button className="button button-secondary" type="button" disabled={editing || busy} aria-label={`Remove ${server.name}`} onClick={() => void remove(server)}><Trash2 size={15}/></button>
+            </div>
+          </li>
+        })}</ul>}
         {!editing && <button ref={addButton} className="button button-secondary" type="button" disabled={busy} onClick={() => { setNotice(null); setDraft(blank) }}><Plus size={16}/>Add a research service</button>}
         {draft && <form className="research-editor" aria-label={saved ? `Edit ${saved.name}` : 'Add a research service'} onSubmit={event => { event.preventDefault(); void save() }}>
           <label className="field">MCP URL<input ref={urlInput} type="url" autoCapitalize="none" spellCheck={false} required maxLength={2048} placeholder="http://crw:3000/mcp" value={draft.url}

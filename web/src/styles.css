@@ -138,6 +138,17 @@ h1 { color: #f0f2ef; font-family: var(--display); font-size: clamp(1.875rem, 3vw
 .service-badge > span { width: 5px; height: 5px; border-radius: 50%; background: #8e7654; }
 .service-badge.configured { color: #91c6a4; }
 .service-badge.configured > span { background: #7ecb99; }
+.health-badge { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px 5px; color: #aab4ac; font-family: var(--mono); font-size: var(--type-small); }
+.health-badge small { color: inherit; font: inherit; opacity: .82; }
+.health-dot { width: 5px; height: 5px; flex: none; border-radius: 50%; background: #8e7654; }
+.health-badge.health-ok { color: #91c6a4; }
+.health-badge.health-ok .health-dot { background: #7ecb99; }
+.health-badge.health-error { color: #e0a194; }
+.health-badge.health-error .health-dot { background: #d07d6d; }
+.health-badge.health-unknown { color: #c4b58f; }
+.service-health { margin-left: auto; }
+.search-health { display: flex; align-items: center; gap: 7px; }
+.search-health > span:first-child { color: #a5b0a7; }
 .field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 15px 13px; }
 .field { display: flex; min-width: 0; flex-direction: column; align-items: stretch; gap: 6px; }
 .field > label { color: #c1c9c2; font-size: var(--type-label); font-weight: 600; }

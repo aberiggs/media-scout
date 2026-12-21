@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Check, CircleAlert, LoaderCircle, Search as SearchIcon, ShieldCheck, Waves, X } from 'lucide-react'
 import type { Settings } from './types'
 import { statusLabel } from './labels'
+import { HealthBadge, type ServiceHealth } from './Health'
 
 type Candidate = { candidateId: string; observations?: Array<{ title: string; indexer?: string; size?: number | null; seeders?: number | null }> }
 type Selection = { candidateId: string; coverage: string; reason: string; uncertainty: string }
@@ -63,7 +64,7 @@ function validConfirmation(value: any): value is Confirmation {
 }
 function items(values?: string[]) { return values?.length ? <ul className="semantic-list">{values.map((value, i) => <li key={`${value}-${i}`}>{value}</li>)}</ul> : <p className="field-hint">None reported</p> }
 
-export function SearchPage({ settings, searchId, searchRevision, active = true, onSearchStarted }: { settings: Settings; searchId?: string; searchRevision: number; active?: boolean; onSearchStarted(id: string, startingRevision: number): void }) {
+export function SearchPage({ settings, searchId, searchRevision, active = true, onSearchStarted, health }: { settings: Settings; searchId?: string; searchRevision: number; active?: boolean; onSearchStarted(id: string, startingRevision: number): void; health?: ServiceHealth }) {
   const [prompt, setPrompt] = useState('')
   const promptTooLong = prompt.length > MAX_SEARCH_PROMPT_LENGTH
   const [result, setResult] = useState<SearchResult | null>(null), [busy, setBusy] = useState(false)
@@ -349,7 +350,7 @@ export function SearchPage({ settings, searchId, searchRevision, active = true, 
        {!!receipts.length && <section className="execution-receipts"><h3>Durable execution receipts</h3>{receipts.map(item=><ReceiptView key={item.executionId} receipt={item} plan={plan ?? { selections: [] }} candidates={byId}/>)}</section>}
     </section>}
   </div><aside className="search-rail" aria-label="Search information">
-    <section className="rail-card search-rail-status"><div className="search-rail-icon"><Waves size={17}/></div><strong>{searchReady ? 'Required settings saved' : 'Setup needed'}</strong><p>{searchReady ? 'Search uses your saved Prowlarr and model settings.' : 'Add a Prowlarr URL, API key, and model API key in Settings.'}</p><div className="search-checks"><span className={prowlarrSaved ? 'configured' : ''}>{prowlarrSaved ? <Check size={14}/> : <CircleAlert size={14}/>} Prowlarr {prowlarrSaved ? 'saved' : 'needed'}</span><span className={modelSaved ? 'configured' : ''}>{modelSaved ? <Check size={14}/> : <CircleAlert size={14}/>} AI model {modelSaved ? 'saved' : 'needed'}</span></div></section>
+    <section className="rail-card search-rail-status"><div className="search-rail-icon"><Waves size={17}/></div><strong>{searchReady ? 'Required settings saved' : 'Setup needed'}</strong><p>{searchReady ? 'Search uses your saved Prowlarr and model settings.' : 'Add a Prowlarr URL, API key, and model API key in Settings.'}</p><div className="search-checks">{health ? <span className="search-health"><span>Prowlarr</span><HealthBadge health={health}/></span> : <span className={prowlarrSaved ? 'configured' : ''}>{prowlarrSaved ? <Check size={14}/> : <CircleAlert size={14}/>} Prowlarr {prowlarrSaved ? 'saved' : 'needed'}</span>}<span className={modelSaved ? 'configured' : ''}>{modelSaved ? <Check size={14}/> : <CircleAlert size={14}/>} AI model {modelSaved ? 'saved' : 'needed'}</span></div></section>
   </aside>
   {confirmation && active && <div className="ops-dialog-backdrop" onMouseDown={event => { if (!execBusy && event.target === event.currentTarget) closeConfirmation() }}><div ref={dialog} className="ops-dialog ops-execution-dialog" role="dialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-description">
      <header className="ops-dialog-head"><div><h2 id="confirm-title">Confirm whole release set</h2><p id="confirm-description">This confirms every release below. No episode assignment is required.</p></div><button className="icon-button" type="button" aria-label="Close confirmation" disabled={execBusy} onClick={closeConfirmation}><X size={17}/></button></header>
